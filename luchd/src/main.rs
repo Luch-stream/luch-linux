@@ -14135,6 +14135,165 @@ mod tests {
         Some((server, client, dest))
     }
 
+    /// A YouTube link `Cast` to a TV without Luch (a DLNA row) over D-Bus, against a fake TV with YouTube behind
+    /// DIAL and a fake Lounge (tv/fake_youtube.rs): DIAL launches the app, Lounge pairs once, the video starts
+    /// where the page was, MediaCmd seeks, the TV's own remote is followed, a second link reuses the remote, and
+    /// StopCast pauses before leaving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_youtube_link_plays_on_a_dial_tv_and_is_controlled_from_here() {
+        use crate::tv::fake_youtube::{FakeYouTube, Seen};
+        let mut yt = FakeYouTube::start().await;
+        *crate::tv::youtube::TEST_ENDPOINTS.lock().unwrap() = Some(yt.endpoints());
+        let d = crate::tv::Device {
+            id: "dlna:fake-youtube-tv".into(),
+            kind: crate::tv::Kind::Dlna,
+            name: "Living room TV".into(),
+            model: String::new(),
+            address: "127.0.0.1".parse().unwrap(),
+            port: yt.http_port,
+            ifname: String::new(),
+            control: crate::tv::Control::Dlna {
+                av_transport: format!("http://127.0.0.1:{}/av", yt.http_port),
+                av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                rendering: None,
+                sink: Vec::new(),
+            },
+        };
+        let id = d.id.clone();
+        let tvs = crate::tv::Tvs::new();
+        tvs.saw(d);
+        let Some((_server, client, dest)) = luch_with_tvs(tvs).await else {
+            return;
+        };
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .member("MediaStateChanged")
+            .unwrap()
+            .build();
+        let mut states = zbus::MessageStream::for_match_rule(rule, &client, None)
+            .await
+            .unwrap();
+        let call = |m: &'static str, body: Value| {
+            let (client, dest, id) = (client.clone(), dest.clone(), id.clone());
+            async move {
+                let path = p::DBUS_PATH;
+                let r = match m {
+                    "Cast" => {
+                        let items = vec![body.as_str().unwrap().to_string()];
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                path,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, items, ""),
+                            )
+                            .await
+                    }
+                    "MediaCmd" => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                path,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, body.to_string()),
+                            )
+                            .await
+                    }
+                    _ => {
+                        client
+                            .call_method(Some(dest.as_str()), path, Some(p::DBUS_NAME), m, &(id,))
+                            .await
+                    }
+                };
+                r.map_err(|e| e.to_string())
+                    .map(|r| r.body().deserialize::<String>().unwrap_or_default())
+            }
+        };
+        // The next state told whose `state` is `want` and whose `pos` is `pos`.
+        async fn state(states: &mut zbus::MessageStream, want: &str, pos: f64) -> Value {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let m = states.next().await.unwrap().unwrap();
+                    let (_, v): (String, String) = m.body().deserialize().unwrap();
+                    let v: Value = serde_json::from_str(&v).unwrap();
+                    if v["state"] == want && (want == "stopped" || v["pos"].as_f64() == Some(pos)) {
+                        return v;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no {want} state at {pos}"))
+        }
+        // What the fake was asked since, the periodic getNowPlaying left out.
+        let asked = |yt: &mut FakeYouTube| {
+            let mut out = Vec::new();
+            while let Ok(s) = yt.seen.try_recv() {
+                if !matches!(&s, Seen::Command(n, _) if n == "getNowPlaying") {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        let command = |name: &str, args: &[(&str, &str)]| {
+            Seen::Command(
+                name.into(),
+                args.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+
+        let first = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42";
+        assert_eq!(call("Cast", json!(first)).await.unwrap(), "media");
+        assert_eq!(
+            asked(&mut yt),
+            [
+                Seen::Launch,
+                Seen::Pair,
+                Seen::Bind,
+                command(
+                    "setPlaylist",
+                    &[("videoId", "dQw4w9WgXcQ"), ("currentTime", "42")]
+                ),
+            ]
+        );
+        state(&mut states, "playing", 42.0).await;
+
+        call("MediaCmd", json!({"do": "seek", "pos": 100}))
+            .await
+            .unwrap();
+        assert_eq!(asked(&mut yt), [command("seekTo", &[("newTime", "100")])]);
+        state(&mut states, "playing", 100.0).await;
+
+        // The TV's own remote, a while after the last command here: followed, said as the receiver's.
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        yt.remote_pause(120.0);
+        assert_eq!(state(&mut states, "paused", 120.0).await["by"], "receiver");
+
+        // Another link to the same TV: the same remote (no launch, pairing or bind), the new video from its start.
+        let second = "https://youtu.be/jNQXAC9IVRw";
+        assert_eq!(call("Cast", json!(second)).await.unwrap(), "media");
+        assert_eq!(
+            asked(&mut yt),
+            [command(
+                "setPlaylist",
+                &[("videoId", "jNQXAC9IVRw"), ("currentTime", "0")]
+            )]
+        );
+        state(&mut states, "playing", 0.0).await;
+
+        // Stop pauses the TV's player and leaves YouTube open.
+        call("StopCast", json!(null)).await.unwrap();
+        assert_eq!(asked(&mut yt), [command("pause", &[])]);
+        let (video, _, playing) = yt.video();
+        assert_eq!((video.as_str(), playing), ("jNQXAC9IVRw", false));
+        let stopped = state(&mut states, "stopped", 0.0).await;
+        assert_eq!(stopped["reason"], "sender");
+        *crate::tv::youtube::TEST_ENDPOINTS.lock().unwrap() = None;
+    }
+
     /// Pictures of one grey each, as PNG files GStreamer reads back; None (said) without pngenc here.
     fn grey_pngs(levels: &[u32]) -> Option<Vec<String>> {
         use gstreamer as gst;

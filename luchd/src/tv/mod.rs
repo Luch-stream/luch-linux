@@ -33,6 +33,8 @@ pub(crate) mod fake_cast;
 #[cfg(test)]
 pub(crate) mod fake_dlna;
 #[cfg(test)]
+pub(crate) mod fake_youtube;
+#[cfg(test)]
 mod tests;
 
 use std::{

@@ -15,14 +15,45 @@ use tokio::{
 
 const DIAL: &str = "urn:dial-multiscreen-org:service:dial:1";
 const ORIGIN: &str = "https://www.youtube.com";
-const PAIR: &str = "https://www.youtube.com/api/lounge/pairing/get_lounge_token_batch";
-const BIND: &str = "https://www.youtube.com/api/lounge/bc/bind";
+const PAIR: &str = "/api/lounge/pairing/get_lounge_token_batch";
+const BIND: &str = "/api/lounge/bc/bind";
 const LIMIT: usize = 256 * 1024;
 // Together these must fit the extension's 180 s Cast deadline. A slow TV should
 // not make a failed discovery take longer, or cause a second setPlaylist.
 const SETUP_WAIT: Duration = Duration::from_secs(22);
 const PLAYBACK_WAIT: Duration = Duration::from_secs(150);
 type Result<T> = std::result::Result<T, &'static str>;
+
+/// Where DIAL is searched for and Lounge is reached. Tests point both at fakes on this machine
+/// (`fake_youtube.rs`), so nothing goes out to the LAN or to YouTube.
+#[derive(Clone)]
+pub(crate) struct Endpoints {
+    pub lounge: String,
+    /// The SSDP group as well as the TV itself; None: only the TV, by unicast.
+    pub group: Option<ssdp::Target>,
+    pub ssdp_port: u16,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Endpoints {
+            lounge: ORIGIN.into(),
+            group: Some(ssdp::Target::default()),
+            ssdp_port: 1900,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_ENDPOINTS: std::sync::Mutex<Option<Endpoints>> = std::sync::Mutex::new(None);
+
+fn endpoints() -> Endpoints {
+    #[cfg(test)]
+    if let Some(e) = TEST_ENDPOINTS.lock().unwrap().clone() {
+        return e;
+    }
+    Endpoints::default()
+}
 
 async fn send(request: RequestBuilder) -> Result<Response> {
     let r = request
@@ -51,17 +82,31 @@ async fn body(request: RequestBuilder) -> Result<Vec<u8>> {
 // Neither SSDP nor the Application-URL header may send us off the selected TV.
 fn local(raw: &str, tv: IpAddr) -> Option<Url> {
     let url = Url::parse(raw).ok()?;
-    (url.scheme() == "http"
-        && url.host_str()?.parse::<IpAddr>().ok()? == tv
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url)
+    // An IPv6 host comes in brackets.
+    let host = url.host_str()?;
+    let host: IpAddr = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()?;
+    (url.scheme() == "http" && host == tv && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
 }
 
 async fn location(tv: IpAddr) -> Result<Url> {
-    let sock = ssdp::discover(ssdp::Target::default(), DIAL, Duration::from_secs(1))
-        .await
-        .map_err(|_| "cannot search for DIAL")?;
+    let e = endpoints();
+    let sock = match e.group {
+        Some(group) => ssdp::discover(group, DIAL, Duration::from_secs(1)).await,
+        None => tokio::net::UdpSocket::bind("0.0.0.0:0").await,
+    }
+    .map_err(|_| "cannot search for DIAL")?;
+    // Asked of the TV itself too (UPnP 1.1 unicast M-SEARCH): it answers even where the group's
+    // packets are dropped (a Wi-Fi that filters multicast, a route into a VPN).
+    let ask = ssdp::m_search(DIAL, 1);
+    for _ in 0..2 {
+        let _ = sock.send_to(ask.as_bytes(), (tv, e.ssdp_port)).await;
+    }
     let mut buf = [0; 4096];
     loop {
         let (n, peer) = sock
@@ -151,13 +196,18 @@ struct Channel {
 
 impl Channel {
     async fn connect(http: Client, screen: &str) -> Result<Self> {
-        let reply = body(http.post(PAIR).form(&[("screen_ids", screen)])).await?;
+        let base = endpoints().lounge;
+        let reply = body(
+            http.post(format!("{base}{PAIR}"))
+                .form(&[("screen_ids", screen)]),
+        )
+        .await?;
         let data: Value =
             serde_json::from_slice(&reply).map_err(|_| "invalid YouTube pairing response")?;
         let token = data["screens"][0]["loungeToken"]
             .as_str()
             .ok_or("YouTube could not pair with this TV")?;
-        let mut url = Url::parse(BIND).unwrap();
+        let mut url = Url::parse(&format!("{base}{BIND}")).map_err(|_| "no YouTube address")?;
         url.query_pairs_mut().extend_pairs([
             ("device", "REMOTE_CONTROL"),
             ("id", &uuid::Uuid::new_v4().to_string()),
@@ -827,6 +877,24 @@ mod tests {
             b"count=1&ofs=0&req0__sc=pause"
         );
         assert_eq!(session.state()["state"], "paused");
+    }
+
+    #[test]
+    fn dial_urls_stay_on_the_tv() {
+        let tv: IpAddr = "192.168.1.20".parse().unwrap();
+        assert!(local("http://192.168.1.20:8008/ssdp/device-desc.xml", tv).is_some());
+        for bad in [
+            "http://192.168.1.21:8008/apps/",
+            "https://192.168.1.20/apps/",
+            "http://user:pw@192.168.1.20/apps/",
+            "http://tv.local:8008/apps/",
+            "file:///etc/passwd",
+        ] {
+            assert!(local(bad, tv).is_none(), "{bad}");
+        }
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert!(local("http://[fe80::1]:8008/apps/", v6).is_some());
+        assert!(local("http://[fe80::2]:8008/apps/", v6).is_none());
     }
 
     #[test]

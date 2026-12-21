@@ -180,6 +180,12 @@ unofficial Lounge API. The TV fetches the video itself. Sending another link to 
 the connection while the first video is playing or paused. To catch missed changes from the TV remote,
 luchd also asks the player for its state every 10 seconds, even on pause. Stop pauses the video and disconnects.
 
+DIAL is found by an M-SEARCH to the SSDP group and to the TV's own address (a unicast M-SEARCH, which still
+reaches it where Wi-Fi drops multicast); only an answer from the TV's address counts, and its description and
+app URLs must stay on that address. Tested against a fake TV and a fake Lounge (`luchd/src/tv/fake_youtube.rs`,
+`a_youtube_link_plays_on_a_dial_tv_and_is_controlled_from_here`); the other senders send YouTube links only to
+Luch receivers (parity scenario `youtube/dial-lounge`).
+
 To check: cast a YouTube link partway through, pause, seek and resume from the browser. Send another
 video from the same tab. The TV should switch without announcing a new remote, and the seek bar
 should follow the second video. Pause and seek with the TV remote; check the browser and the window
