@@ -1,33 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // On every page: a "To TV" button over each video, and once cast, the TV's controls over the page's player:
 // play/pause, position, speed, sound track and subtitles, as the TV reports them. The page's own video waits.
-(() => {
+(async () => {
   "use strict";
   const B = typeof browser !== "undefined" ? browser : chrome;
-  const T = {
-    ru: { cast: "На ТВ", waiting: "Ждём ТВ…", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
-        off: "Выкл.", choose: "Куда показать?", relay: "Не вышло и через браузер — идёт через сеть этого компьютера",
-        browser: "ТВ не смог открыть ссылку сам — идёт через браузер",
-        loading: "Загрузка…", paused: "Пауза", ended: "Закончилось", quality: "Качество", best: "лучшее для ТВ",
-        failed: "ТВ не смог это воспроизвести", app: "Открыто в приложении YouTube на",
-        noReceivers: "Не найдено ни одного приёмника Луча", noVideo: "На странице нет видео" },
-    uk: { cast: "На ТБ", waiting: "Чекаємо на ТБ…", on: "Відтворюється на", stop: "Зупинити", speed: "Швидкість", sound: "Звук", subs: "Субтитри",
-        off: "Вимк.", choose: "Куди показати?", relay: "Не вийшло й через браузер — іде через мережу цього комп’ютера",
-        browser: "ТБ не зміг відкрити посилання сам — іде через браузер",
-        loading: "Завантаження…", paused: "Пауза", ended: "Закінчилося", quality: "Якість", best: "найкраща для ТБ",
-        failed: "ТБ не зміг це відтворити", app: "Відкрито в застосунку YouTube на",
-        noReceivers: "Не знайдено жодного приймача Luch", noVideo: "На сторінці немає відео" },
-    en: { cast: "To TV", waiting: "Waiting for TV…", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
-        off: "Off", choose: "Show it where?", relay: "Not through the browser either: it goes through this computer's own network",
-        browser: "The TV could not open the link itself: it goes through the browser",
-        loading: "Loading…", paused: "Paused", ended: "Ended", quality: "Quality", best: "best for the TV",
-        failed: "The TV could not play it", app: "Opened in the YouTube app on",
-        noReceivers: "No Luch receiver found", noVideo: "No video on this page" },
-  }[LuchCore.langOf(navigator.language)];
   const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
   const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // The words, in the browser's language (navigator.language): the background reads them from _locales (a page's
+  // script may not), asked again a few times while it starts (Firefox's, behind restored tabs). None: no button.
+  let W = null;
+  for (let i = 0; i < 5 && !W; i++) {
+    const r = await Promise.race([send({ op: "words", lang: navigator.language }), sleep(3000).then(() => ({ ok: false }))]);
+    if (r.ok && r.words) W = r.words;
+    else await sleep(1000);
+  }
+  if (!W) return;
+  const T = LuchCore.section(W, "page_");
 
   // ---- episodes: this frame's adapters (episodes.js). The page's own players (main.js) are asked by the
   // background in the page's world, apart from this script: nothing the page says comes through here.
@@ -247,7 +238,7 @@
     } finally {
       if (pendingCast === pending) showPending(null);
     }
-    if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
+    if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, W, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (r.youtube) {
@@ -269,7 +260,7 @@
   }
 
   function chooseThen(v, list) {
-    if (!list.length) return toast(T.noReceivers);
+    if (!list.length) return toast(T.no_receivers);
     menu.replaceChildren(Object.assign(document.createElement("b"), { textContent: T.choose }));
     for (const r of list) {
       const b = document.createElement("button");
@@ -318,7 +309,7 @@
       if (!c.youtube && s.reason !== "screen_not_shown") return;
       if (s.state === "stopped") return releasePage();
       c.state = s;
-      const note = LuchCore.screenNote(s, 0, navigator.language);
+      const note = LuchCore.screenNote(s, 0, W);
       if (note) toast(note, 15000);
       draw();
     });
@@ -333,7 +324,7 @@
     c.timer = setTimeout(() => {
       // A state came (the TV's own, or the host's waiting, already said): nothing to add.
       if (cast !== c || c.state) return;
-      const said = LuchCore.screenNote(null, LuchCore.SCREEN_WAIT_MS, navigator.language);
+      const said = LuchCore.screenNote(null, LuchCore.SCREEN_WAIT_MS, W);
       $(".note").textContent = said;
       toast(said);
     }, LuchCore.SCREEN_WAIT_MS);
@@ -489,7 +480,7 @@
     if (!dragging && s.dur) $(".seek").value = String(Math.round((pos / s.dur) * 1000));
     $(".seek").disabled = !s.dur;
     $(".time").textContent = s.dur ? `${clock(pos)} / ${clock(s.dur)}` : clock(pos);
-    $(".note").textContent = LuchCore.screenNote(s, 0, navigator.language) ||
+    $(".note").textContent = LuchCore.screenNote(s, 0, W) ||
       { loading: T.loading, paused: T.paused, ended: T.ended }[s.state] || (s.w ? `${s.w}×${s.h}` : "");
     $(".rate").value = String(s.rate || 1);
     fill($(".audio"), (s.tracks && s.tracks.audio) || [], s.sel && s.sel.audio, T.sound, false);
@@ -655,7 +646,7 @@
     if (m.luch === "state" && cast && m.receiver === cast.receiver) {
       if (cast.youtube && (leftVideo() || (m.seq !== undefined && m.seq !== cast.seq))) return;
       // The TV waits for someone to open Luch on it, or nobody did: said once, and in the panel while it waits.
-      const said = LuchCore.screenNote(m.state, 0, navigator.language);
+      const said = LuchCore.screenNote(m.state, 0, W);
       if (said && (!cast.state || cast.state.reason !== m.state.reason || cast.state.state !== m.state.state)) toast(said, 15000);
       if (m.state.state === "stopped") return releasePage(!["page_left", "replaced"].includes(m.state.reason));
       if (m.state.state === "error" && (!cast.state || cast.state.state !== "error")) {
@@ -673,7 +664,7 @@
     } else if (m.luch === "castBiggest") {
       const v = best();
       if (v) castVideo(v, m.receiver);
-      else toast(T.noVideo);
+      else toast(T.no_video);
     }
   });
 

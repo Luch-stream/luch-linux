@@ -10,6 +10,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const core = require("../core.js");
 const episodes = require("../episodes.js");
+const { words, extensionFetch } = require("./words.js");
 
 const TAB = 5;
 const KODIK = "https://kodik.example/seria/1005/h5/720p?only_episode=true&episode=5";
@@ -54,7 +55,7 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
     return t;
   };
   const chrome = {
-    runtime: { connectNative: () => port, onMessage: ev("message"), id: "luch" },
+    runtime: { connectNative: () => port, onMessage: ev("message"), id: "luch", getURL: (f) => `chrome-extension://luch/${f}` },
     webRequest: { onHeadersReceived: ev("headers") },
     webNavigation: { onCommitted: ev("committed"), onHistoryStateUpdated: ev("history"), getAllFrames: async () => frames },
     tabs: {
@@ -93,9 +94,7 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
     chrome, LuchCore: core, LuchEpisodes: episodes, console, URL, Promise, AbortController,
     setTimeout: later, clearTimeout, setInterval: (f, ms) => intervals.push({ f, ms }),
     Date: { now: () => clock.t }, navigator: { language: "en" },
-    fetch: async () => {
-      throw new Error("offline");
-    },
+    fetch: extensionFetch("chrome-extension://luch/"), // its own files (the words); anything else offline
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8"), ctx);
   const ask = (msg, sender) => new Promise((res) => on.message(msg, Object.assign({ tab: { id: TAB } }, sender), (r) => res(JSON.parse(JSON.stringify(r)))));
@@ -745,4 +744,14 @@ test("a worker woken without being told shows the ink kept from before", async (
   const b = browser(site(), { stored: { darkToolbar: true } });
   await b.settle();
   assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
+});
+
+test("the words come from _locales in the page's language: a page asks for them, a cast's error is in them", async () => {
+  const b = browser(() => null);
+  assert.deepEqual((await b.ask({ op: "words", lang: "uk-UA" })).words, words("uk"));
+  assert.deepEqual((await b.ask({ op: "words", lang: "de-DE" })).words, words("en"), "no folder: English");
+  const page = { title: "Film", pageUrl: KODIK, currentTime: 0, paused: false, playbackRate: 1, subs: [], lang: "ru-RU" };
+  const r = await b.ask(castMsg("blob:https://kodik.example/x", 0, { page }), { frameId: 4, url: KODIK });
+  assert.equal(r.ok, false);
+  assert.equal(r.error, words("ru").no_source_not_started);
 });
