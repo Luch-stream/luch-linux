@@ -2884,20 +2884,27 @@ version = "0.8.0"
 dependencies = [
  "eframe",
  "egui_kittest",
- "fluent-bundle",
- "fluent-syntax",
  "futures-util",
  "harfrust",
+ "luch-i18n",
  "raw-window-handle",
  "serde_json",
  "skrifa",
  "tokio",
- "unic-langid",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "winit",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "luch-i18n"
+version = "0.8.0"
+dependencies = [
+ "fluent-bundle",
+ "fluent-syntax",
+ "unic-langid",
 ]
 
 [[package]]
@@ -2993,6 +3000,7 @@ dependencies = [
  "linauto-capture",
  "linauto-ipc",
  "linauto-protocol",
+ "luch-i18n",
  "luch-integrations",
  "luch-latency",
  "luch-proto",

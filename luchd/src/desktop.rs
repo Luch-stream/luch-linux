@@ -382,49 +382,17 @@ pub async fn restore_menus(lang: &str) -> Option<(Vec<&'static str>, String, Str
 /// The notice after the menus came back: where they are kept now, or the packages to install where they could not.
 /// `lang` as update::lang().
 pub fn menus_notice(failed: &[&str], lang: &str) -> (String, String) {
-    let packages = failed.join(", ");
-    match (failed.is_empty(), lang) {
-        (true, "ru") => (
-            "Меню «Показать на ТВ» Луча сохранено".into(),
-            "Меню файлового менеджера больше не входит в пакет luch: теперь оно установлено для вас, управлять им \
-             можно в настройках Луча, «Встраивание в рабочий стол». Закройте файловый менеджер один раз, чтобы \
-             оно появилось."
-                .into(),
-        ),
-        (true, "uk") => (
-            "Меню Luch «Show on TV» збережено".into(),
-            "Меню файлового менеджера більше не входить до пакета luch: тепер його встановлено для вас, керувати \
-             ним можна в налаштуваннях Luch, «Вбудовування в робочий стіл». Закрийте файловий менеджер один раз, \
-             щоб воно з’явилося."
-                .into(),
-        ),
-        (true, _) => (
-            "Luch's \"Show on TV\" menu is kept".into(),
-            "The file manager's menu no longer comes with the luch package: it is installed for you now, and in \
-             Luch's Settings, Desktop integration. Close the file manager once to see it."
-                .into(),
-        ),
-        (false, "ru") => (
-            "Меню «Показать на ТВ» Луча пропало".into(),
-            format!(
-                "Меню файлового менеджера больше не входит в пакет luch: установите {packages} или меню в настройках \
-                 Луча, «Встраивание в рабочий стол»."
-            ),
-        ),
-        (false, "uk") => (
-            "Меню Luch «Show on TV» зникло".into(),
-            format!(
-                "Меню файлового менеджера більше не входить до пакета luch: встановіть {packages} або меню в \
-                 налаштуваннях Luch, «Вбудовування в робочий стіл»."
-            ),
-        ),
-        (false, _) => (
-            "Luch's \"Show on TV\" menu is gone".into(),
-            format!(
-                "The file manager's menu no longer comes with the luch package: install {packages}, or the menu in \
-                 Luch's Settings, Desktop integration."
-            ),
-        ),
+    if failed.is_empty() {
+        (
+            crate::i18n::t(lang, "menus-kept-title"),
+            crate::i18n::t(lang, "menus-kept-body"),
+        )
+    } else {
+        let packages = failed.join(", ");
+        (
+            crate::i18n::t(lang, "menus-gone-title"),
+            crate::i18n::tf(lang, "menus-gone-body", &[("packages", &packages)]),
+        )
     }
 }
 

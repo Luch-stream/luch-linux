@@ -26,6 +26,9 @@ mod display;
 mod enc;
 mod find;
 mod hantro;
+mod i18n;
+#[cfg(test)]
+mod i18n_golden;
 mod in_step;
 mod input;
 mod ladder;
@@ -4280,7 +4283,7 @@ async fn allow_fast(conn: Connection, upd: Updates) {
     let lang = update::lang();
     let why = match heal_setcap(&update::kind()) {
         (None, _) => None,
-        (Some(_), None) => Some(update::fast_failed(lang, true).to_string()),
+        (Some(_), None) => Some(update::fast_failed(lang, true)),
         (Some(kms), Some(from)) => match update::SETCAP
             .into_iter()
             .find(|p| std::path::Path::new(p).exists())
@@ -4374,6 +4377,17 @@ async fn check_once(conn: &Connection, upd: &Updates, quiet: bool) -> Result<(),
     out
 }
 
+/// The notification of a start right after an update to `v`: its title, and what a new login brings (`relogin`).
+fn updated_words(lang: &str, relogin: bool, v: &str) -> (String, String) {
+    let title = i18n::tf(lang, "updated-title", &[("version", v)]);
+    let body = if relogin {
+        i18n::t(lang, "updated-relogin")
+    } else {
+        String::new()
+    };
+    (title, body)
+}
+
 /// The daily check, and the one notification per new version. A start right after an update says it is done.
 async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::Tvs>) {
     let lang = update::lang();
@@ -4401,7 +4415,7 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
             let (title, body, button) = update::fast_notice(lang);
             let (conn, upd) = (conn.clone(), upd.clone());
             tokio::spawn(async move {
-                if notify_button(&conn, title, body, Some(button)).await {
+                if notify_button(&conn, &title, &body, Some(&button)).await {
                     allow_fast(conn, upd).await;
                 }
             });
@@ -4411,18 +4425,8 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
         update::set("updating", "");
         let relogin = update::setting("relogin").as_deref() == Some("1") || ext_relogin;
         update::set("relogin", "");
-        let body = match (relogin, lang) {
-            (false, _) => "",
-            (true, "ru") => "Меню в верхней панели обновится при следующем входе в систему.",
-            (true, "uk") => "Меню у верхній панелі оновиться під час наступного входу в систему.",
-            (true, _) => "The menu in the top bar updates at your next login.",
-        };
-        let title = match lang {
-            "ru" => format!("Луч обновлён до {v}"),
-            "uk" => format!("Luch оновлено до {v}"),
-            _ => format!("Luch is updated to {v}"),
-        };
-        let _ = notify_button(&conn, &title, body, None).await;
+        let (title, body) = updated_words(lang, relogin, &v);
+        let _ = notify_button(&conn, &title, &body, None).await;
     }
     // Not at once: the login has more urgent things to do.
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -4447,7 +4451,7 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
                     let (title, body, button) = update::notice(&rel.version, &kind, lang);
                     let (conn, upd, st, tvs) = (conn.clone(), upd.clone(), st.clone(), tvs.clone());
                     tokio::spawn(async move {
-                        if notify_button(&conn, &title, &body, button).await {
+                        if notify_button(&conn, &title, &body, button.as_deref()).await {
                             if let Err(e) = start_update(&conn, &upd, &st, &tvs) {
                                 eprintln!("[luchd] update: {e}");
                             }
@@ -4485,7 +4489,7 @@ async fn show_waits(st: &Shared, conn: &Connection, id: &str, name: &str, v: &Va
     if kind == "media" {
         media_changed(conn, id, &waiting).await;
     }
-    let said = note(conn, name, limits::not_shown_text(update::lang()), before).await;
+    let said = note(conn, name, &limits::not_shown_text(update::lang()), before).await;
     let kept = match st.lock().await.waiting.get_mut(id) {
         Some(w) if w.gen == gen => {
             w.note = said;
@@ -4512,7 +4516,7 @@ async fn show_waits(st: &Shared, conn: &Connection, id: &str, name: &str, v: &Va
             };
             if let Some(w) = w {
                 close_note(&conn, w.note).await;
-                note(&conn, &name, limits::nobody_opened_text(update::lang()), 0).await;
+                note(&conn, &name, &limits::nobody_opened_text(update::lang()), 0).await;
             }
         });
     }
@@ -4709,7 +4713,7 @@ fn start_update(
 ) -> Result<(), String> {
     let kind = update::kind();
     let update::Kind::Release { bin } = kind else {
-        return Err(kind.how(update::lang()).into());
+        return Err(kind.how(update::lang()));
     };
     let rel = {
         let mut s = upd.lock().unwrap();
@@ -6015,7 +6019,7 @@ async fn run_channel(
                             close_note(&conn, w.note).await;
                             if v["reason"] == "screen_not_shown" {
                                 let lang = update::lang();
-                                note(&conn, &name, limits::nobody_opened_text(lang), 0).await;
+                                note(&conn, &name, &limits::nobody_opened_text(lang), 0).await;
                             }
                         }
                         let _ = events.send(v);

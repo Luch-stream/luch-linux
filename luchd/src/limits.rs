@@ -198,42 +198,22 @@ pub fn in_codec(block: Option<Value>, codec: &str, plays: &[&'static str]) -> Op
 
 /// The receiver's `screen_not_shown` (PROTOCOL.md 4, "When the screen does not come up"): the show waits on the TV.
 /// `lang` as update::lang(); one text with the other senders.
-pub fn not_shown_text(lang: &str) -> &'static str {
-    match lang {
-        "ru" => {
-            "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). \
-             Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
-        }
-        "uk" => {
-            "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). \
-             Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому»."
-        }
-        _ => {
-            "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
-             To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
-        }
-    }
+pub fn not_shown_text(lang: &str) -> String {
+    crate::i18n::t(lang, "not-shown")
 }
 
 /// The receiver's `stop` with reason `screen_not_shown` (a show or mirroring): nobody opened it in its minute.
-pub fn nobody_opened_text(lang: &str) -> &'static str {
-    match lang {
-        "ru" => "Никто не открыл показ на ТВ",
-        "uk" => "Ніхто не відкрив показ на ТБ",
-        _ => "Nobody opened the show on the TV",
-    }
+pub fn nobody_opened_text(lang: &str) -> String {
+    crate::i18n::t(lang, "nobody-opened")
 }
 
 /// The receiver's `stop` with reason `stopped_elsewhere` (PROTOCOL.md 4o): `who`, the hello name of the device that
 /// stopped this computer's show, already one plain line; another device when it is empty.
 pub fn stopped_elsewhere_text(lang: &str, who: &str) -> String {
-    match (lang, who.is_empty()) {
-        ("ru", true) => "Показ остановили с другого устройства".into(),
-        ("ru", false) => format!("{who} остановил(а) показ"),
-        ("uk", true) => "Показ зупинили з іншого пристрою".into(),
-        ("uk", false) => format!("{who} зупинив(-ла) показ"),
-        (_, true) => "Another device stopped the show".into(),
-        (_, false) => format!("{who} stopped the show"),
+    if who.is_empty() {
+        crate::i18n::t(lang, "stopped-elsewhere-anon")
+    } else {
+        crate::i18n::tf(lang, "stopped-elsewhere", &[("who", who)])
     }
 }
 
@@ -244,7 +224,8 @@ pub fn stop_reason(v: &Value) -> &'static str {
         Some("screen_closed") => {
             "the picture was closed on the receiver (Home, another app, or its screen went off)"
         }
-        Some("screen_not_shown") => nobody_opened_text("en"),
+        // English, as the other details here (en.ftl's nobody-opened).
+        Some("screen_not_shown") => "Nobody opened the show on the TV",
         Some("stopped_elsewhere") => "another device stopped it",
         _ => "stopped by receiver",
     }

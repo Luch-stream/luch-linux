@@ -16,6 +16,8 @@ use std::{
 
 use serde_json::{json, Value};
 
+use crate::i18n;
+
 pub const LATEST: &str = "https://api.github.com/repos/Luch-stream/luch-linux/releases/latest";
 pub const EVERY: Duration = Duration::from_secs(24 * 3600);
 const SETTINGS: &str = "update";
@@ -74,50 +76,14 @@ impl Kind {
 
     /// What a person does to update, in one plain sentence in `lang` (as [`lang`]); empty for a release, where the
     /// button does it.
-    pub fn how(&self, lang: &str) -> &'static str {
-        match (self, lang) {
-            (Kind::Release { .. }, _) => "",
-            (Kind::Package { atomic: true, .. }, "ru") => {
-                "Луч входит в систему: он обновится со следующим обновлением системы."
-            }
-            (Kind::Package { atomic: true, .. }, "uk") => {
-                "Luch входить до системи: він оновиться з наступним оновленням системи."
-            }
-            (Kind::Package { atomic: true, .. }, _) => {
-                "Luch comes with the system: it is updated with the next system update."
-            }
-            (Kind::Package { alt: true, .. }, "ru") => {
-                "Обновите его вместе с системой: в «Центре приложений» (Обновления) или в терминале: sudo apt-get update && sudo apt-get dist-upgrade"
-            }
-            (Kind::Package { alt: true, .. }, "uk") => {
-                "Оновіть його разом із системою: у «Центрі програм» (Оновлення) або в терміналі: sudo apt-get update && sudo apt-get dist-upgrade"
-            }
-            (Kind::Package { alt: true, .. }, _) => {
-                "Update it with the system: in Software (Updates), or in a terminal: sudo apt-get update && sudo apt-get dist-upgrade"
-            }
-            (Kind::Package { .. }, "ru") => {
-                "Обновите его так же, как систему: в «Центре приложений» или менеджером пакетов."
-            }
-            (Kind::Package { .. }, "uk") => {
-                "Оновіть його так само, як систему: у «Центрі програм» або менеджером пакетів."
-            }
-            (Kind::Package { .. }, _) => {
-                "Update it the way you update the system: the Software app or the package manager."
-            }
-            (Kind::Flatpak, "ru") => {
-                "Обновите его в Discover или «Центре приложений», или в терминале: flatpak update"
-            }
-            (Kind::Flatpak, "uk") => {
-                "Оновіть його в Discover чи «Центрі програм» або в терміналі: flatpak update"
-            }
-            (Kind::Flatpak, _) => "Update it in Discover or Software, or in a terminal: flatpak update",
-            (Kind::Source, "ru") => {
-                "Собран из исходников: в его папке выполните git pull && ./install.sh"
-            }
-            (Kind::Source, "uk") => {
-                "Зібраний із вихідного коду: у його теці виконайте git pull && ./install.sh"
-            }
-            (Kind::Source, _) => "Built from source: in its folder run git pull && ./install.sh",
+    pub fn how(&self, lang: &str) -> String {
+        match self {
+            Kind::Release { .. } => String::new(),
+            Kind::Package { atomic: true, .. } => i18n::t(lang, "update-how-atomic"),
+            Kind::Package { alt: true, .. } => i18n::t(lang, "update-how-alt"),
+            Kind::Package { .. } => i18n::t(lang, "update-how-package"),
+            Kind::Flatpak => i18n::t(lang, "update-how-flatpak"),
+            Kind::Source => i18n::t(lang, "update-how-source"),
         }
     }
 }
@@ -202,16 +168,9 @@ fn message_locale_from(var: impl Fn(&str) -> Option<String>) -> String {
     }
 }
 
-/// "ru", "uk" or "en": the desktop's language among those luchd's notifications are written in.
+/// The desktop's language among those luchd's own words are written in (lang/*.ftl): "ru", "uk", else "en".
 pub fn lang() -> &'static str {
-    let l = locale();
-    if l.starts_with("ru") {
-        "ru"
-    } else if l.starts_with("uk") {
-        "uk"
-    } else {
-        "en"
-    }
+    i18n::of_locale(&locale())
 }
 
 /// What the latest release offers for this computer.
@@ -474,36 +433,21 @@ pub fn kms_from(setcap: &str, from: Option<String>, dir: &Path, uid: u32) -> Opt
 pub const KMS_ROOT_SH: &str = r#"set -e; umask 022; case $2 in /usr/local/libexec/luch/luch-kms|/var/lib/luch-kms/luch-kms) ;; *) echo "luch: not a place for luch-kms: $2" >&2; exit 2;; esac; case $3 in setcap|/usr/sbin/setcap|/sbin/setcap|/usr/bin/setcap|/bin/setcap) ;; *) echo "luch: not setcap: $3" >&2; exit 2;; esac; [ -f "$1" ] && [ ! -L "$1" ] || { echo "luch: not a plain file: $1" >&2; exit 2; }; exec 3<"$1"; u=$(stat -L -c %u /dev/fd/3); [ -f /dev/fd/3 ] && [ ! -L "$1" ] && [ "$(stat -L -c %d:%i /dev/fd/3)" = "$(stat -c %d:%i -- "$1")" ] && [ "$u" != 0 ] && [ "$u" = "${PKEXEC_UID:-${SUDO_UID:-$u}}" ] || { echo "luch: $1 is not a file of the user who asked" >&2; exit 2; }; install -d -o root -g root -m 0755 "${2%/*}"; rm -f "$2.new"; cat <&3 >"$2.new"; chown root:root "$2.new"; chmod 0755 "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2""#;
 
 /// The notification after an update that left the fast mode waiting for the password: title, text, its button.
-pub fn fast_notice(lang: &str) -> (&'static str, &'static str, &'static str) {
-    match lang {
-        "ru" => (
-            "Луч обновился: быстрому режиму снова нужен пароль",
-            "Обновление заменило помощника быстрого режима, и его право читать экран нужно дать снова. Остальные режимы работают.",
-            "Разрешить",
-        ),
-        "uk" => (
-            "Luch оновився: швидкому режиму знову потрібен пароль",
-            "Оновлення замінило помічника швидкого режиму, і його право читати екран треба надати знову. Інші режими працюють.",
-            "Дозволити",
-        ),
-        _ => (
-            "Luch was updated: the fast mode needs your password again",
-            "The update replaced the fast mode's helper, and its permission to read the screen must be given again. The other modes work.",
-            "Allow",
-        ),
-    }
+pub fn fast_notice(lang: &str) -> (String, String, String) {
+    (
+        i18n::t(lang, "fast-notice-title"),
+        i18n::t(lang, "fast-notice-body"),
+        i18n::t(lang, "fast-notice-button"),
+    )
 }
 
 /// What the notification says when the fast mode was not allowed: with `no_copy`, there was nothing to make root's
 /// copy from, and installing again is the way.
-pub fn fast_failed(lang: &str, no_copy: bool) -> &'static str {
-    match (lang, no_copy) {
-        ("ru", true) => "Помощник быстрого режима не найден. Установите Луч заново через install.sh (строка с сайта): установка сама спросит пароль. Остальные режимы работают.",
-        ("uk", true) => "Помічника швидкого режиму не знайдено. Встановіть Luch знову через install.sh (рядок із сайту): встановлення саме запитає пароль. Інші режими працюють.",
-        (_, true) => "The fast mode's helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work.",
-        ("ru", false) => "Быстрый режим не разрешён: остальные режимы работают",
-        ("uk", false) => "Швидкий режим не дозволено: інші режими працюють",
-        (_, false) => "The fast mode is not allowed: the other modes work",
+pub fn fast_failed(lang: &str, no_copy: bool) -> String {
+    if no_copy {
+        i18n::t(lang, "fast-failed-no-copy")
+    } else {
+        i18n::t(lang, "fast-failed")
     }
 }
 
@@ -686,27 +630,15 @@ pub fn remembered() -> Option<Release> {
 }
 
 /// The notification's words: (summary, body, button) for `version`.
-pub fn notice(version: &str, kind: &Kind, lang: &str) -> (String, String, Option<&'static str>) {
-    let (summary, body, button) = match lang {
-        "ru" => (
-            format!("Вышел Луч {version}"),
-            "Обновление займёт минуту; показ на ТВ оно не прервёт.",
-            "Обновить",
-        ),
-        "uk" => (
-            format!("Вийшов Luch {version}"),
-            "Оновлення займе хвилину; показ на ТБ воно не перерве.",
-            "Оновити",
-        ),
-        _ => (
-            format!("Luch {version} is out"),
-            "Updating takes a minute and does not interrupt a show on the TV.",
-            "Update",
-        ),
-    };
+pub fn notice(version: &str, kind: &Kind, lang: &str) -> (String, String, Option<String>) {
+    let summary = i18n::tf(lang, "update-out-title", &[("version", version)]);
     match kind {
-        Kind::Release { .. } => (summary, body.into(), Some(button)),
-        _ => (summary, kind.how(lang).into(), None),
+        Kind::Release { .. } => (
+            summary,
+            i18n::t(lang, "update-out-body"),
+            Some(i18n::t(lang, "update-out-button")),
+        ),
+        _ => (summary, kind.how(lang), None),
     }
 }
 

@@ -1,0 +1,15 @@
+[package]
+name = "luch-i18n"
+version = "0.8.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Luch's texts in Fluent files, one per language, bundled into the program: English fills the gaps"
+
+[dependencies]
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+# The tests' look at the files themselves: the same ids and arguments in every language.
+fluent-syntax = { version = "0.12", optional = true }
+
+[features]
+check = ["dep:fluent-syntax"]
