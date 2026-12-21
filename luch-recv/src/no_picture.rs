@@ -59,7 +59,7 @@ pub fn words(locale: &str, why: Why, who: &str) -> String {
 
 /// The language of messages, as gettext picks it: LANGUAGE's first unless the locale is C, else LC_ALL,
 /// LC_MESSAGES, LANG.
-fn locale() -> String {
+pub fn locale() -> String {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()

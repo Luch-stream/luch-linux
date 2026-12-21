@@ -415,8 +415,14 @@ async fn sound_and_no_picture_is_said_and_unsaid() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let after = start.elapsed();
+    // In the desktop's language, as a person sees it: whatever this test runs under.
+    let words = luch_recv::no_picture::words(
+        &luch_recv::no_picture::locale(),
+        luch_proto::no_picture::Why::AppHidden,
+        "Linux Laptop",
+    );
     assert!(
-        says("up no_picture: Linux Laptop shares one app"),
+        says(&format!("up no_picture: {words}")),
         "{:?}",
         seen.lock().unwrap().told
     );

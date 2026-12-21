@@ -22,10 +22,45 @@
 #include <stdlib.h>
 #include <string.h>
 
+// What reading and converting a file needs of FFmpeg, named in `out` when this one was built without it (empty:
+// nothing lacks). A build configured with --disable-everything has none of it: every open then fails with "Protocol
+// not found" or "Invalid data", which says nothing of the cause.
+void luch_conv_missing(char *out, size_t n) {
+    if (!n) return;
+    out[0] = 0;
+    void *opaque = NULL;
+    const char *p;
+    int file = 0;
+    while ((p = avio_enum_protocols(&opaque, 0)))
+        if (!strcmp(p, "file")) file = 1;
+    struct { int lacks; const char *name; } need[] = {
+        {!file, "the file protocol"},
+        {!av_find_input_format("mov"), "the mov/mp4 demuxer"},
+        {!av_find_input_format("matroska"), "the matroska demuxer"},
+        {!av_find_input_format("mpegts"), "the mpegts demuxer"},
+        {!av_guess_format("mp4", NULL, NULL), "the mp4 muxer"},
+        {!av_guess_format("matroska", NULL, NULL), "the matroska muxer"},
+        {!avcodec_find_decoder(AV_CODEC_ID_H264), "the h264 decoder"},
+        {!avcodec_find_encoder_by_name("aac"), "the aac encoder"},
+    };
+    for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
+        if (!need[i].lacks) continue;
+        size_t l = strlen(out);
+        if (l + 1 < n) snprintf(out + l, n - l, "%s%s", l ? ", " : "", need[i].name);
+    }
+}
+
 static void say(char *err, size_t n, const char *what, int r) {
     char e[128] = "";
     if (r < 0) av_strerror(r, e, sizeof e);
     snprintf(err, n, "%s%s%s", what, r < 0 ? ": " : "", e);
+    // A file that will not open in an FFmpeg built without the parts for it: said so.
+    if (r < 0 && !strcmp(what, "open")) {
+        char m[256];
+        luch_conv_missing(m, sizeof m);
+        size_t l = strlen(err);
+        if (m[0] && l + 1 < n) snprintf(err + l, n - l, " (this FFmpeg was built without %s)", m);
+    }
 }
 
 static void copy_str(char *dst, size_t n, const char *s) { snprintf(dst, n, "%s", s ? s : ""); }

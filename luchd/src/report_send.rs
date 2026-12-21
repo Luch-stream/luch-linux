@@ -68,8 +68,13 @@ const SECRET: [&str; 4] = [".ssh", ".gnupg", ".config", ".local/share/keyrings"]
 /// Whether a file may be attached to a report (ReportWith): any program on the session bus can ask, so only a plain
 /// file the person could have picked: an absolute path to a regular file that is not a link and not empty, with no
 /// part of its path (as given and as it really is) starting with a dot, and nothing under `home`'s `.ssh`,
-/// `.gnupg`, `.config` or `.local/share/keyrings`.
+/// `.gnupg`, `.config` or `.local/share/keyrings`. In the system's temporary folder only the parts below it count:
+/// a distribution may give each person a hidden one (ALT's pam_tmpdir: TMPDIR=/tmp/.private/<user>).
 pub fn check_file(path: &Path, home: Option<&Path>) -> Result<Checked, String> {
+    check_file_in(path, home, &std::env::temp_dir())
+}
+
+fn check_file_in(path: &Path, home: Option<&Path>, tmp: &Path) -> Result<Checked, String> {
     let shown = path.display();
     let not_file = || format!("{shown} is not a file");
     if !path.is_absolute() {
@@ -80,8 +85,15 @@ pub fn check_file(path: &Path, home: Option<&Path>) -> Result<Checked, String> {
         return Err(not_file());
     }
     let real = path.canonicalize().map_err(|_| not_file())?;
+    let tmp_real = tmp.canonicalize().ok();
     let hidden = |p: &Path| {
-        p.components().any(|c| {
+        let below = [Some(tmp), tmp_real.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|t| t.is_absolute())
+            .find_map(|t| p.strip_prefix(t).ok())
+            .unwrap_or(p);
+        below.components().any(|c| {
             matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.'))
         })
     };
@@ -2175,6 +2187,35 @@ pub(crate) mod tests {
         assert!(refused(&base.join("home/Videos/key.mp4")).contains("not a file"));
         std::os::unix::fs::symlink(base.join("home/.ssh"), base.join("home/Videos/keys")).unwrap();
         assert!(refused(&base.join("home/Videos/keys/id_ed25519")).contains("not attached"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // ALT's pam_tmpdir gives each person TMPDIR=/tmp/.private/<user>: a file there is no hidden file, one in a
+    // hidden folder below it still is, and the hidden folder beside it too.
+    #[test]
+    fn a_hidden_temporary_folder_of_the_system_is_not_a_hidden_folder() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("luch-tmpdir-{}", uuid::Uuid::new_v4()));
+        let tmp = base.join(".private/anna");
+        for d in [".private/anna/.cache", ".private/other"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let write = |p: &str| {
+            std::fs::write(base.join(p), b"video").unwrap();
+            base.join(p)
+        };
+        let ok = write(".private/anna/screen.mp4");
+        assert_eq!(check_file_in(&ok, None, &tmp).unwrap().path, ok);
+        for refused in [".private/anna/.cache/a.mp4", ".private/other/a.mp4"] {
+            let e = check_file_in(&write(refused), None, &tmp).unwrap_err();
+            assert!(e.contains("not attached"), "{refused}: {e}");
+        }
+        // Without that temporary folder the same file is in a hidden one.
+        assert!(check_file_in(&ok, None, Path::new("/nonexistent"))
+            .unwrap_err()
+            .contains("not attached"));
         let _ = std::fs::remove_dir_all(base);
     }
 
