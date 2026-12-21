@@ -1,7 +1,7 @@
 //! A fake TV with YouTube behind DIAL, and a fake Lounge (`youtube.rs`): an SSDP answer to a unicast M-SEARCH,
 //! the DIAL description and app resource, Lounge's pairing, its BrowserChannel bind (the session, the long-poll
-//! event stream, the commands) and a player that answers the commands as a TV's YouTube app does. Everything on
-//! 127.0.0.1; nothing goes to the LAN or to YouTube.
+//! event stream, the commands, each number taken once and in order, the remote's leave) and a player that answers
+//! the commands as a TV's YouTube app does. Everything on 127.0.0.1; nothing goes to the LAN or to YouTube.
 
 use std::{
     collections::HashMap,
@@ -28,6 +28,10 @@ pub enum Seen {
     Bind,
     /// A Lounge command: its name and arguments (without `req0_`).
     Command(String, HashMap<String, String>),
+    /// A command numbered past the next one expected (`ofs` ahead of the server): BrowserChannel does not run it.
+    Lost(String),
+    /// The remote left (BrowserChannel's terminate).
+    Terminate,
 }
 
 #[derive(Default)]
@@ -37,6 +41,14 @@ struct Player {
     pos: f64,
     playing: bool,
     aid: u64,
+    /// The number the next command must have: each is taken once, in order.
+    next_ofs: u64,
+    /// A remote is bound and has not left: the TV's app shows it as connected.
+    connected: bool,
+    /// Commands are answered this much later (taken first): a reply the sender may give up on.
+    ack_delay: std::time::Duration,
+    /// The next command request never reaches the server: its connection is dropped unread.
+    lose_next: bool,
 }
 
 pub struct FakeYouTube {
@@ -104,6 +116,21 @@ impl FakeYouTube {
         p.pos = at;
         let e = state_change(&p);
         emit(&mut p, &self.events, e);
+    }
+
+    /// Whether the TV's YouTube app would list a connected remote now.
+    pub fn remote_connected(&self) -> bool {
+        self.player.lock().unwrap().connected
+    }
+
+    /// The next command request is lost on its way: the sender gets no answer, the server never saw it.
+    pub fn lose_next_command(&self) {
+        self.player.lock().unwrap().lose_next = true;
+    }
+
+    /// Commands are taken at once but answered `d` later.
+    pub fn slow_acks(&self, d: std::time::Duration) {
+        self.player.lock().unwrap().ack_delay = d;
     }
 
     pub fn video(&self) -> (String, f64, bool) {
@@ -232,6 +259,8 @@ async fn serve(
             {
                 let mut p = player.lock().unwrap();
                 p.aid = p.aid.max(1);
+                p.next_ofs = 0;
+                p.connected = true;
             }
             reply(&mut c, "200 OK", "", &format!("{}\n{data}\n", data.len())).await
         }
@@ -247,46 +276,76 @@ async fn serve(
                 return;
             }
             while let Ok(frame) = rx.recv().await {
-                if c.write_all(frame.as_bytes()).await.is_err() {
+                // The session ended: the long poll with it.
+                if frame.is_empty() || c.write_all(frame.as_bytes()).await.is_err() {
                     return;
                 }
             }
         }
         ("POST", "/api/lounge/bc/bind") if query.get("SID").map(String::as_str) == Some(SID) => {
             let f = form(&body);
-            let name = f.get("req0__sc").cloned().unwrap_or_default();
-            let args: HashMap<String, String> = f
-                .iter()
-                .filter_map(|(k, v)| Some((k.strip_prefix("req0_")?.to_string(), v.clone())))
-                .filter(|(k, _)| k != "_sc")
-                .collect();
-            let _ = seen.send(Seen::Command(name.clone(), args.clone()));
-            let ack = {
+            if !player.lock().unwrap().connected {
+                return reply(&mut c, "400 Unknown SID", "", "").await;
+            }
+            if std::mem::take(&mut player.lock().unwrap().lose_next) {
+                return;
+            }
+            if f.get("TYPE").map(String::as_str) == Some("terminate") {
+                player.lock().unwrap().connected = false;
+                let _ = seen.send(Seen::Terminate);
+                let _ = events.send(String::new());
+                return reply(&mut c, "200 OK", "", "").await;
+            }
+            let count: u64 = f.get("count").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ofs: u64 = f.get("ofs").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (ack, delay) = {
                 let mut p = player.lock().unwrap();
-                let num = |k: &str| args.get(k).and_then(|v| v.parse::<f64>().ok());
-                let e = match name.as_str() {
-                    "setPlaylist" => {
-                        p.video = args.get("videoId").cloned().unwrap_or_default();
-                        p.pos = num("currentTime").unwrap_or(0.0);
-                        p.playing = true;
-                        Some(now_playing(&p))
+                for i in 0..count {
+                    let name = f.get(&format!("req{i}__sc")).cloned().unwrap_or_default();
+                    let prefix = format!("req{i}_");
+                    let args: HashMap<String, String> = f
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))
+                        })
+                        .filter(|(k, _)| k != "_sc")
+                        .collect();
+                    // BrowserChannel: a number already taken is a repeat, one past the next a gap.
+                    match (ofs + i).cmp(&p.next_ofs) {
+                        std::cmp::Ordering::Less => continue,
+                        std::cmp::Ordering::Greater => {
+                            let _ = seen.send(Seen::Lost(name));
+                            continue;
+                        }
+                        std::cmp::Ordering::Equal => p.next_ofs += 1,
                     }
-                    "play" | "pause" => {
-                        p.playing = name == "play";
-                        Some(state_change(&p))
+                    let _ = seen.send(Seen::Command(name.clone(), args.clone()));
+                    let num = |k: &str| args.get(k).and_then(|v| v.parse::<f64>().ok());
+                    let e = match name.as_str() {
+                        "setPlaylist" => {
+                            p.video = args.get("videoId").cloned().unwrap_or_default();
+                            p.pos = num("currentTime").unwrap_or(0.0);
+                            p.playing = true;
+                            Some(now_playing(&p))
+                        }
+                        "play" | "pause" => {
+                            p.playing = name == "play";
+                            Some(state_change(&p))
+                        }
+                        "seekTo" => {
+                            p.pos = num("newTime").unwrap_or(p.pos);
+                            Some(state_change(&p))
+                        }
+                        "getNowPlaying" => Some(now_playing(&p)),
+                        _ => None,
+                    };
+                    if let Some(e) = e {
+                        emit(&mut p, &events, e);
                     }
-                    "seekTo" => {
-                        p.pos = num("newTime").unwrap_or(p.pos);
-                        Some(state_change(&p))
-                    }
-                    "getNowPlaying" => Some(now_playing(&p)),
-                    _ => None,
-                };
-                if let Some(e) = e {
-                    emit(&mut p, &events, e);
                 }
-                format!("[{},{},0]", p.aid + 1, p.aid)
+                (format!("[{},{},0]", p.aid + 1, p.aid), p.ack_delay)
             };
+            tokio::time::sleep(delay).await;
             reply(&mut c, "200 OK", "", &format!("{}\n{ack}\n", ack.len())).await
         }
         _ => reply(&mut c, "404 Not Found", "", "").await,
