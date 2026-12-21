@@ -25,6 +25,7 @@ mod discovery;
 mod display;
 mod enc;
 mod find;
+mod hantro;
 mod in_step;
 mod input;
 mod ladder;
@@ -46,6 +47,7 @@ mod quiet;
 mod reach;
 mod report_send;
 mod reports;
+mod screencopy;
 mod show;
 #[cfg(test)]
 mod sound_path;
@@ -58,6 +60,7 @@ mod volume;
 mod wake;
 mod web_auth;
 mod web_tls;
+mod wlrcopy;
 mod x11;
 
 use std::{collections::HashMap, error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -518,6 +521,21 @@ type AirAsks = mpsc::Sender<(
     oneshot::Sender<Result<Value, String>>,
 )>;
 
+/// The mode a show asked as "fast" takes where luch-kms is not installed at all (a PinePhone, an install without the
+/// password): the portal's whole screen, as the person would pick by hand, instead of a refusal. None: as asked.
+fn without_kms(source: &str, kms_missing: bool) -> Option<&'static str> {
+    (kms_missing && matches!(source, "fast" | "fast169")).then_some("monitor")
+}
+
+/// Whether a row's TV is shown this computer's screen: by any of its ways, not only the first (a projector with Luch
+/// and AirPlay mirrors by AirPlay under its Luch row; `luchctl mirror --way` waits on that row, as do the menus).
+fn row_mirrors<'a>(
+    mut ways: impl Iterator<Item = &'a str>,
+    mirroring: impl Fn(&str) -> bool,
+) -> bool {
+    ways.any(mirroring)
+}
+
 #[interface(name = "dev.luch.Luch1")]
 impl Luch {
     /// One row per TV: a Luch receiver, or a TV without Luch (its kind is in `Devices`). `connected` is a control
@@ -537,7 +555,9 @@ impl Luch {
                 w.ifname.clone(),
                 w.port,
                 st.conns.contains_key(&w.id) || playing,
-                st.mirrors.contains_key(&w.id),
+                row_mirrors(g.ways.iter().map(|w| w.id.as_str()), |id| {
+                    st.mirrors.contains_key(id)
+                }),
             ));
         }
         // Heard over Bluetooth: the strongest signal, the nearest TV, first; then by name.
@@ -1048,6 +1068,13 @@ impl Luch {
         height: u32,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
+        let source = match without_kms(&source, mirror::kms_missing().is_some()) {
+            Some(portal) => {
+                eprintln!("[luchd] mirror {id}: no luch-kms here, the screen goes through the portal ({portal})");
+                portal.to_string()
+            }
+            None => source,
+        };
         if (width, height) != (0, 0)
             && (!(320..=7680).contains(&width)
                 || !(240..=4320).contains(&height)
@@ -1425,9 +1452,17 @@ impl Luch {
     /// X11 desktop recorded by the X server (x11.rs) makes no second screen.
     async fn sources(&self) -> Vec<String> {
         let x11 = x11::route_here(false).await == x11::Route::X11;
+        // What the portal's dialog can give (a wlroots portal: the whole screen only): the window and the menus
+        // offer nothing that would only fail with "cannot show one window".
+        let portal = if x11 {
+            None
+        } else {
+            mirror::portal_source_types().await
+        };
         mirror::available_sources()
             .into_iter()
             .filter(|s| !(x11 && *s == "virtual"))
+            .filter(|s| mirror::portal_gives(s, portal))
             .map(String::from)
             .collect()
     }
@@ -6811,6 +6846,7 @@ async fn start_mirror(
         sizes: (aim != display::Aim::Virtual).then_some(sizes),
         niri_virtual,
         mirror169,
+        boxed: false,
         audio,
         sound,
         red,
@@ -7146,6 +7182,7 @@ async fn start_cast_mirror(
         sizes: None,
         niri_virtual,
         mirror169,
+        boxed: false,
         ws: None,
         cast: Some(started.media.clone()),
         sink: None,
@@ -7247,6 +7284,7 @@ async fn start_live_sound(
         sizes: None,
         niri_virtual: false,
         mirror169: false,
+        boxed: false,
         ws: None,
         cast: None,
         sink: Some(mirror::Sink {
@@ -7542,6 +7580,7 @@ async fn start_dlna_screen(
         sizes: None,
         niri_virtual: o.source == "virtual" && mirror::niri_virtual_available(),
         mirror169,
+        boxed: false,
         ws: None,
         cast: None,
         sink: Some(mirror::Sink {
@@ -8393,6 +8432,9 @@ async fn start_airplay_screen(
         ));
     }
     let (target, link) = airplay_link(st, conn, &d, sender_id, host).await?;
+    // The old way's receivers (XGIMI's nbcast and the like) draw the stream as it comes over their whole screen: a
+    // portrait phone's 540x1080 went out stretched to 16:9. Their picture is the box, with bars of ours.
+    let boxed = link.fair.is_some();
     let mut o = Options {
         latency: airplay_latency(),
         hevc,
@@ -8402,7 +8444,7 @@ async fn start_airplay_screen(
     // The fast path shows the biggest monitor: the picture takes its shape (16:10 stays 16:10, scaled into the
     // device's screen), as an iPhone's does, and the device puts the bars where its own screen needs them. A 16:9
     // picture of a 16:10 screen had bars of ours inside it, and a Mac's AirPlay receiver showed them with its own.
-    if kms && !mirror169 && o.size.is_none() {
+    if kms && !mirror169 && o.size.is_none() && !boxed {
         if let Some((px, _, _)) = display::biggest_monitor().await {
             o.size = Some((px.width, px.height));
         }
@@ -8610,6 +8652,7 @@ async fn start_airplay_screen(
         size,
         niri_virtual,
         mirror169,
+        boxed,
         cast: None,
         sink: None,
         // The device's own feedback paces the picture: no cap but the size's.
@@ -8758,6 +8801,7 @@ async fn start_airplay_group(
         size: display::Size::default(),
         niri_virtual: false,
         mirror169: false,
+        boxed: false,
         cast: None,
         sink: None,
         kbps: 0,
@@ -9490,6 +9534,7 @@ impl MiracastShow {
             sizes: None,
             niri_virtual: source == "virtual" && mirror::niri_virtual_available(),
             mirror169: source == "fast169",
+            boxed: false,
             ws: None,
             cast: None,
             sink: Some(opened.sink()),
@@ -11497,6 +11542,24 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_fast_mode_without_luch_kms_goes_through_the_portal() {
+        assert_eq!(super::without_kms("fast", true), Some("monitor"));
+        assert_eq!(super::without_kms("fast169", true), Some("monitor"));
+        assert_eq!(super::without_kms("fast", false), None);
+        assert_eq!(super::without_kms("window", true), None);
+        assert_eq!(super::without_kms("audio", true), None);
+    }
+
+    #[test]
+    fn a_row_is_shown_to_by_any_of_its_ways() {
+        // A projector with Luch first and AirPlay second: the AirPlay show is the row's.
+        let ways = ["ec2fd251", "airplay:8a0f5a41ce5e", "cast:c37c"];
+        assert!(super::row_mirrors(ways.into_iter(), |id| id == "airplay:8a0f5a41ce5e"));
+        assert!(super::row_mirrors(ways.into_iter(), |id| id == "ec2fd251"));
+        assert!(!super::row_mirrors(ways.into_iter(), |_| false));
+    }
+
     /// LUCH-45: a receiver older than now_playing answers it with "unknown"; it is sent no more of it.
     #[test]
     fn a_receiver_older_than_a_message_is_told_by_its_answer() {

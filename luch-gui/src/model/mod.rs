@@ -53,6 +53,8 @@ pub struct Model {
     /// What the desktop asks for; `None` without a settings portal.
     pub dark_desktop: Option<bool>,
     sizes: HashMap<String, (u32, u32)>,
+    /// The way picked by hand for each TV, by its row's id: the kind (`cast`, `airplay`...), kept between runs.
+    pub ways: HashMap<String, String>,
     /// As luchd last listed them.
     pub receivers: Vec<Receiver>,
     /// The code luchd waits for, if any.
@@ -241,7 +243,10 @@ impl Model {
                 return self.listed(receivers, now)
             }
             Event::Receivers(_) => {}
-            Event::MirrorFailed(id, reason) => self.failed(&id, reason, now),
+            Event::MirrorFailed(id, reason) => {
+                let id = self.row_of(&id);
+                self.failed(&id, reason, now)
+            }
             Event::Moved(from) => {
                 self.moving.remove(&from);
             }

@@ -44,6 +44,10 @@ impl App {
             .as_deref()
             .map_or_else(Prefs::default, Prefs::load);
         let mut model = Model::default();
+        model.ways = prefs::ways_path(|name| std::env::var_os(name))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| prefs::parse_ways(&t))
+            .unwrap_or_default();
         let commands = start_luch(&mut model);
         let worker = Worker::start(move || ctx.request_repaint());
         worker.send(commands);

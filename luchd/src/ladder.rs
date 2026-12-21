@@ -17,11 +17,32 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-/// One rung: a codec (a MIME type of PROTOCOL.md), encoded on the GPU or (H.264 only) on the CPU.
+/// One rung: a codec (a MIME type of PROTOCOL.md), encoded on the GPU or (H.264 only) on the CPU; or H.264 on a
+/// V4L2 video encoder of luch-hantro-enc (`vpu`, hantro.rs: a Rockchip RK3399's VEPU2), between the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rung {
     pub codec: &'static str,
     pub gpu: bool,
+    pub vpu: bool,
+}
+
+/// `rungs` with H.264 on the VPU put in before H.264 on the CPU (or last, without one, where the show can be
+/// H.264: `first` is, or the receiver shows it).
+pub fn with_vpu(mut rungs: Vec<Rung>, first: &'static str, shows: &[&'static str]) -> Vec<Rung> {
+    let vpu = Rung {
+        codec: AVC,
+        gpu: false,
+        vpu: true,
+    };
+    if rungs.contains(&vpu) {
+        return rungs;
+    }
+    match rungs.iter().position(|r| r.codec == AVC && !r.gpu) {
+        Some(at) => rungs.insert(at, vpu),
+        None if first == AVC || shows.contains(&AVC) => rungs.push(vpu),
+        None => {}
+    }
+    rungs
 }
 
 /// The ladder of a show: `first` (the codec the session picked, the receiver's preference) where this path has it on
@@ -40,6 +61,7 @@ pub fn build(
         out.push(Rung {
             codec: first,
             gpu: true,
+            vpu: false,
         });
     }
     for m in [AV1, HEVC, AVC] {
@@ -47,6 +69,7 @@ pub fn build(
             out.push(Rung {
                 codec: m,
                 gpu: true,
+                vpu: false,
             });
         }
     }
@@ -54,6 +77,7 @@ pub fn build(
         out.push(Rung {
             codec: AVC,
             gpu: false,
+            vpu: false,
         });
     }
     out
@@ -653,7 +677,49 @@ mod tests {
     const CPU: bool = false;
 
     fn r(codec: &'static str, gpu: bool) -> Rung {
-        Rung { codec, gpu }
+        Rung {
+            codec,
+            gpu,
+            vpu: false,
+        }
+    }
+
+    #[test]
+    fn the_vpu_goes_before_the_cpu() {
+        let vpu = Rung {
+            codec: AVC,
+            gpu: false,
+            vpu: true,
+        };
+        // Between the GPU's rungs and H.264 on the CPU.
+        assert_eq!(
+            with_vpu(vec![r(AV1, GPU), r(AVC, CPU)], AV1, &[AV1, AVC]),
+            vec![r(AV1, GPU), vpu, r(AVC, CPU)]
+        );
+        // Without a software encoder: last, where the show may be H.264.
+        assert_eq!(with_vpu(vec![], AVC, &[]), vec![vpu]);
+        assert_eq!(
+            with_vpu(vec![r(AV1, GPU)], AV1, &[AV1, AVC]),
+            vec![r(AV1, GPU), vpu]
+        );
+        // Not where it may not (a receiver of HEVC alone), and only once.
+        assert_eq!(
+            with_vpu(vec![r(HEVC, GPU)], HEVC, &[HEVC]),
+            vec![r(HEVC, GPU)]
+        );
+        assert_eq!(
+            with_vpu(vec![vpu, r(AVC, CPU)], AVC, &[]),
+            vec![vpu, r(AVC, CPU)]
+        );
+        // Its size is the CPU's.
+        let sizes = Sizes {
+            gpu: vec![],
+            cpu: crate::display::Size {
+                width: 1280,
+                height: 720,
+            },
+        };
+        assert_eq!(sizes.of(vpu).width, 1280);
     }
 
     #[test]

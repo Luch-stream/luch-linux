@@ -170,6 +170,9 @@ pub struct Target {
     /// Web receiver: browsers take no UDP, media goes over its websocket instead.
     pub niri_virtual: bool,
     pub mirror169: bool,
+    /// The receiver draws the picture as it comes over its whole screen (the old way's AirPlay receivers): the
+    /// shared screen's shape is kept inside the box with bars of ours, not sent as its own shape.
+    pub boxed: bool,
     pub ws: Option<WebMedia>,
     /// A TV with Google Cast: media goes into its Cast Streaming session instead (tv/cast_stream).
     pub cast: Option<crate::tv::cast_stream::Media>,
@@ -683,6 +686,30 @@ pub(crate) async fn cursor_mode(sc: &Screencast) -> Option<CursorMode> {
     .find(|m| offered.contains(*m))
 }
 
+/// The kinds of picture this desktop's portal captures (its AvailableSourceTypes); None when it cannot be asked.
+/// As bits: monitor 1, window 2, virtual 4 (the portal's own).
+pub(crate) async fn portal_source_types() -> Option<u32> {
+    let sc = Screencast::new().await.ok()?;
+    sc.available_source_types().await.ok().map(|f| f.bits())
+}
+
+/// Whether a show of `source` ("monitor", "window", "virtual") can be had from a portal that captures `offered`.
+/// The fast mode and niri's own screen do without the portal; a portal that cannot be asked is taken to give all.
+pub(crate) fn portal_gives(source: &str, offered: Option<u32>) -> bool {
+    let Some(offered) = offered else {
+        return true;
+    };
+    match source {
+        "monitor" => offered & 1 != 0,
+        "window" => offered & 2 != 0,
+        "virtual" => {
+            offered & 4 != 0
+                || (std::env::var_os("NIRI_SOCKET").is_some() && niri_virtual_available())
+        }
+        _ => true,
+    }
+}
+
 /// Whether this desktop's portal can capture `source` at all: a virtual screen is GNOME's and KDE's, not wlroots'
 /// or Hyprland's (LUCH-14 asked for one on such a desktop). Said in words before the person sees any dialog.
 pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), String> {
@@ -755,11 +782,22 @@ async fn start_in(
     start: &mut Value,
     cmd: &mpsc::Sender<Cmd>,
     events: &mut broadcast::Receiver<Value>,
+    full_range: bool,
 ) -> Result<Value, String> {
     if let Some(video) = start.get_mut("video") {
         video["codec"] = json!(codec);
     }
     luch_proto::color::put(start, welcome, &COLOR);
+    // The VPU's YUV is full range (hantro.rs), as its SPS says.
+    if full_range {
+        if let Some(c) = start
+            .get_mut("video")
+            .and_then(|v| v.get_mut("color"))
+            .filter(|c| c.is_object())
+        {
+            c["range"] = json!("full");
+        }
+    }
     cmd.send(Cmd::Send(start.clone()))
         .await
         .map_err(|_| "control channel closed")?;
@@ -2174,9 +2212,20 @@ enum Out {
     Sink(Arc<dyn MediaSink>),
 }
 
-/// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue.
-const BURST: usize = 16;
-const BURST_GAP: Duration = Duration::from_micros(250);
+/// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue. LUCH_UDP_BURST and
+/// LUCH_UDP_GAP_US (µs) change them, to measure what a network loses.
+fn burst() -> (usize, Duration) {
+    static B: std::sync::OnceLock<(usize, Duration)> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        (
+            n("LUCH_UDP_BURST")
+                .filter(|&b| b > 0)
+                .map_or(16, |b| b as usize),
+            Duration::from_micros(n("LUCH_UDP_GAP_US").unwrap_or(250)),
+        )
+    })
+}
 
 impl Tx {
     /// The same stream to several receivers (a group), each on its own socket.
@@ -2449,9 +2498,10 @@ impl Tx {
                 let most = parts.iter().map(|(_, _, p)| p.len()).max().unwrap_or(0);
                 let mut pkt = Vec::with_capacity(HEADER + SHARD);
                 // Shard by shard to every receiver, so none of a group waits for the others' whole frame.
+                let (per_burst, gap) = burst();
                 for i in 0..most {
-                    if i > 0 && i % BURST == 0 {
-                        std::thread::sleep(BURST_GAP); // ponytail: fixed pacing, ~3 ms for a 200 KB IDR
+                    if i > 0 && i % per_burst == 0 {
+                        std::thread::sleep(gap); // ponytail: fixed pacing, ~3 ms for a 200 KB IDR
                     }
                     for (d, delay, p) in &parts {
                         let Some((h, chunk)) = p.get(i) else {
@@ -2897,12 +2947,24 @@ async fn portal_capture(
         match crate::input::portal::open(source, &dir, cancel).await {
             Ok((r, fd)) => return Ok(Capture::Remote(Arc::new(r), fd)),
             // Stopped, or nobody there: no second dialog.
-            Err(e) if expected_end(&e) => return Err(e),
+            Err(e) if !remote_falls_back(&e) => return Err(e),
+            // A desktop without the RemoteDesktop portal (Phosh, wlroots): said as that, not as the ScreenCast
+            // error the attempt's lookup words it in, which read as if there were no screen sharing at all.
+            Err(e) if e.starts_with(NO_SCREENCAST) => {
+                eprintln!("[luchd] no RemoteDesktop portal here: screencast only")
+            }
             Err(e) => eprintln!("[luchd] {e}; screencast only"),
         }
     }
     let (sc, session, fd, node, size) = portal(source, cancel).await?;
     Ok(Capture::Cast(sc, session, fd, node, size))
+}
+
+/// Whether the RemoteDesktop session's failure `e` leaves the plain screencast to try: any but a stop or nobody there.
+/// A portal without RemoteDesktop at all (xdg-desktop-portal-wlr: Phosh, Sway) names that interface and comes out as
+/// NO_SCREENCAST, which says nothing of its ScreenCast.
+fn remote_falls_back(e: &str) -> bool {
+    !expected_end(e) || e.starts_with(NO_SCREENCAST)
 }
 
 /// Whether the session is Plasma's (XDG_CURRENT_DESKTOP carries it, inside a Flatpak too).
@@ -3276,7 +3338,11 @@ impl Ways {
             node: String::new(),
             gpu: Vec::new(),
             cpu: None,
-            rungs: vec![Rung { codec, gpu: true }],
+            rungs: vec![Rung {
+                codec,
+                gpu: true,
+                vpu: false,
+            }],
         }
     }
 
@@ -3301,9 +3367,17 @@ impl Ways {
             (render_node(), can.gpu(), can.cpu())
         };
         let mut rungs = rungs_for(codec, shows, &gpu, cpu.is_some());
+        // H.264 on the VPU (luch-hantro-enc, hantro.rs) before the CPU's, on the portal's path.
+        if !kms && crate::hantro::device().is_some() {
+            rungs = crate::ladder::with_vpu(rungs, codec, shows);
+        }
         // luch-kms with nothing found here: it is tried as before, it may have what this luchd's FFmpeg has not.
         if rungs.is_empty() && kms {
-            rungs.push(Rung { codec, gpu: true });
+            rungs.push(Rung {
+                codec,
+                gpu: true,
+                vpu: false,
+            });
         }
         let mut ways = Ways {
             kms,
@@ -3314,13 +3388,16 @@ impl Ways {
         };
         let rungs = std::mem::take(&mut ways.rungs);
         ways.rungs = crate::ladder::usable(rungs, |r| {
-            r.gpu && crate::ladder::refused(&ways.node, r.codec, &ways.name(*r))
+            (r.gpu || r.vpu) && crate::ladder::refused(&ways.node, r.codec, &ways.name(*r))
         });
         ways
     }
 
     /// How a rung is encoded on this path.
     fn encoding(&self, r: Rung) -> Encoding {
+        if r.vpu {
+            return Encoding::Gst(crate::hantro::ELEMENT);
+        }
         match (r.gpu, self.cpu) {
             (true, _) => Encoding::Va,
             (false, Some(e)) => e,
@@ -3361,10 +3438,18 @@ fn rungs_for(
     }
     let mut rungs = Vec::new();
     if gpu.contains(&codec) {
-        rungs.push(Rung { codec, gpu: true });
+        rungs.push(Rung {
+            codec,
+            gpu: true,
+            vpu: false,
+        });
     }
     if codec == luch_proto::session::AVC && cpu {
-        rungs.push(Rung { codec, gpu: false });
+        rungs.push(Rung {
+            codec,
+            gpu: false,
+            vpu: false,
+        });
     }
     rungs
 }
@@ -3404,6 +3489,394 @@ struct SoundIn {
     from: Option<&'static str>,
 }
 
+/// Frames in memory turned as the portal says (pipewiresrc's image-orientation from PipeWire's VideoTransform): a
+/// phone turned on its side gives buffers of the panel's upright shape with "rotate-90", which would go out on their
+/// side in a portrait box.
+fn turned_in_memory(in_memory: bool) -> &'static str {
+    if in_memory && gst::ElementFactory::find("videoflip").is_some() {
+        "! videoflip video-direction=auto "
+    } else {
+        ""
+    }
+}
+
+/// Frames in memory turned, their colours made I420, on a V4L2 memory-to-memory converter (v4l2convert: Rockchip's
+/// RGA, i.MX's PXP, ...), not by the processor: on a PinePhone Pro videoflip and videoconvertscale took 35 ms of a
+/// core a picture, the RGA 7 (luchd 178% to 130%, 10 to 12 pictures a second). Turned as the portal says by
+/// turn_with, which puts a converter with the turn's controls in its place.
+const TURNED_ON_CONVERTER: &str =
+    "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=I420 ";
+
+/// The same for H.264 on the VPU (hantro.rs): turned and scaled into the stream's box on the converter, still BGRx,
+/// which the VPU converts to YUV itself; the bars are the encoder's.
+const TURNED_ON_CONVERTER_BGRX: &str =
+    "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=BGRx ";
+
+/// What pipewiresrc is asked for on the VPU's DMA-BUF path: linear XRGB, which the VPU reads where it is (hantro.rs).
+/// The compositor writes the screen into it on the GPU: no copy back into memory (phoc's glReadPixels into shared
+/// memory held a PinePhone Pro's screen to 15-17 pictures a second at 70% of a core), no converter, no copy by the
+/// processor; the VPU turns a screen on its side as it reads it. Not Rockchip's RGA in between: it maps only as many
+/// pages as its format's size, and a compositor's buffer has more ("Failed to map video buffer to RGA").
+const VPU_DMABUF_CAPS: &str = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24";
+
+/// Whether the VPU's show takes the portal's frames as DMA-BUFs (LUCH_VPU_DMABUF=0: in memory, through the converter).
+fn vpu_dmabuf() -> bool {
+    std::env::var("LUCH_VPU_DMABUF").map_or(true, |v| v != "0")
+}
+
+/// A screen's turn as pipewiresrc tells it (image-orientation: rotate-90, flip-rotate-0, ...) in degrees clockwise and
+/// whether it is mirrored.
+fn turn_of(orientation: &str) -> Option<(u32, bool)> {
+    let (flip, turn) = match orientation.strip_prefix("flip-") {
+        Some(t) => (true, t),
+        None => (false, orientation),
+    };
+    let deg = turn.strip_prefix("rotate-")?.parse().ok()?;
+    matches!(deg, 0 | 90 | 180 | 270).then_some((deg, flip))
+}
+
+/// A V4L2 converter that turns by `turn`: its rotate and horizontal_flip controls.
+fn v4l2_turner((deg, flip): (u32, bool)) -> Option<gst::Element> {
+    let e = gst::ElementFactory::make("v4l2convert").build().ok()?;
+    let controls = gst::Structure::builder("c")
+        .field("rotate", deg as i32)
+        .field("horizontal_flip", flip as i32)
+        .build();
+    e.set_property("extra-controls", &controls);
+    Some(e)
+}
+
+/// Whether there is a V4L2 converter here that takes the screen's frames and turns them clockwise, tried once on a
+/// picture whose left half is white: turned, its top half is (a converter without the rotate control, or none, and
+/// the processor does it). LUCH_CONVERTER=cpu: the processor always.
+fn converter_turns() -> bool {
+    static TURNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TURNS.get_or_init(|| {
+        if std::env::var("LUCH_CONVERTER").is_ok_and(|v| v == "cpu")
+            || gst::ElementFactory::find("v4l2convert").is_none()
+        {
+            return false;
+        }
+        let turns = turns_clockwise(v4l2_turner).unwrap_or_else(|e| {
+            eprintln!(
+                "[luchd] the V4L2 converter does not turn the screen ({e}): the processor does"
+            );
+            false
+        });
+        if turns {
+            eprintln!("[luchd] the screen is turned and converted on the V4L2 converter");
+        }
+        turns
+    })
+}
+
+/// Whether `make`'s element turns a 64x32 BGRx picture, its left half white, by 90 degrees clockwise into I420.
+fn turns_clockwise(make: fn((u32, bool)) -> Option<gst::Element>) -> Result<bool, String> {
+    let p = gst::Pipeline::new();
+    let src = gst_app::AppSrc::builder()
+        .caps(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "BGRx")
+                .field("width", 64i32)
+                .field("height", 32i32)
+                .field("framerate", gst::Fraction::new(0, 1))
+                .build(),
+        )
+        .format(gst::Format::Time)
+        .build();
+    let turner = make((90, false)).ok_or("no element")?;
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("format", "I420")
+                .field("width", 32i32)
+                .field("height", 64i32)
+                .build(),
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let sink = gst_app::AppSink::builder().sync(false).build();
+    p.add_many([src.upcast_ref(), &turner, &caps, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+    gst::Element::link_many([src.upcast_ref(), &turner, &caps, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+    p.set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let mut frame = vec![0u8; 64 * 32 * 4];
+    for row in frame.chunks_mut(64 * 4) {
+        row[..32 * 4].fill(255);
+    }
+    let _ = src.push_buffer(gst::Buffer::from_mut_slice(frame));
+    let got = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+    let _ = p.set_state(gst::State::Null);
+    let got = got.ok_or("no picture out of it")?;
+    let b = got
+        .buffer()
+        .ok_or("no buffer")?
+        .map_readable()
+        .map_err(|e| e.to_string())?;
+    let mean = |rows: std::ops::Range<usize>| {
+        rows.clone().map(|r| b[r * 32 + 16] as u32).sum::<u32>() / rows.len() as u32
+    };
+    Ok(mean(4..28) > 150 && mean(36..60) < 60)
+}
+
+/// The converter named `name` in `p` put in again, made by `make` for the screen's turn, each time pipewiresrc tells
+/// of a new one (a phone turned on its side mid-show): a converter's turn is set when it starts. The size after it,
+/// the capsfilter `fit`'s, is the screen's turned, at its shape: a converter scales too, and would stretch the
+/// picture to the stream's size (a portrait screen across the whole frame). What comes after fits it with borders.
+fn turn_with(
+    p: &gst::Pipeline,
+    name: &str,
+    fit: &str,
+    fit_in: Option<(i32, i32)>,
+    make: impl Fn((u32, bool)) -> Option<gst::Element> + Send + Sync + 'static,
+) {
+    let Some(first) = p.by_name(name) else {
+        return;
+    };
+    let fit = p.by_name(fit);
+    // The converter's output format as the pipeline has it (I420, or BGRx for the VPU).
+    let format = fit
+        .as_ref()
+        .and_then(|f| f.property::<Option<gst::Caps>>("caps"))
+        .and_then(|c| c.structure(0)?.get::<String>("format").ok())
+        .unwrap_or_else(|| "I420".into());
+    let shape = move |size: Option<(i32, i32)>, (deg, _): (u32, bool)| {
+        let (Some(fit), Some((w, h))) = (&fit, size) else {
+            return;
+        };
+        let (w, h) = if deg % 180 == 90 { (h, w) } else { (w, h) };
+        let (w, h) = fit_in.map_or((w, h), |b| fitted((w, h), b));
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", format.as_str())
+            .field("width", w)
+            .field("height", h)
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        fit.set_property("caps", caps);
+    };
+    let Some(up) = first.static_pad("sink").and_then(|s| s.peer()) else {
+        return;
+    };
+    let bin = p.downgrade();
+    // The converter, its turn and the screen's size as it comes.
+    let now = Mutex::new((first, (0u32, false), None::<(i32, i32)>));
+    up.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |up, info| {
+        let Some(gst::PadProbeData::Event(ev)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let t = match ev.view() {
+            gst::EventView::Caps(c) => {
+                let mut now = now.lock().unwrap();
+                now.2 = c.caps().structure(0).and_then(|s| {
+                    Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                });
+                shape(now.2, now.1);
+                return gst::PadProbeReturn::Ok;
+            }
+            gst::EventView::Tag(t) => t,
+            _ => return gst::PadProbeReturn::Ok,
+        };
+        let Some(turn) = t
+            .tag()
+            .get::<gst::tags::ImageOrientation>()
+            .and_then(|o| turn_of(o.get()))
+        else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut now = now.lock().unwrap();
+        let (Some(bin), true) = (bin.upgrade(), now.1 != turn) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(new) = make(turn) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        // The converter works in the thread that pushes into it, this one: no frame is in it now.
+        let old = now.0.clone();
+        let down = old.static_pad("src").and_then(|s| s.peer());
+        if let Some(sink) = old.static_pad("sink") {
+            let _ = up.unlink(&sink);
+        }
+        if let (Some(src), Some(d)) = (old.static_pad("src"), &down) {
+            let _ = src.unlink(d);
+        }
+        let _ = old.set_state(gst::State::Null);
+        let _ = bin.remove(&old);
+        shape(now.2, turn);
+        let linked = bin.add(&new).is_ok()
+            && new.static_pad("sink").is_some_and(|s| up.link(&s).is_ok())
+            && down
+                .as_ref()
+                .zip(new.static_pad("src"))
+                .is_some_and(|(d, s)| s.link(d).is_ok())
+            && new.sync_state_with_parent().is_ok();
+        if !linked {
+            eprintln!("[luchd] the screen turned, and its converter could not be put in again");
+            return gst::PadProbeReturn::Ok;
+        }
+        eprintln!(
+            "[luchd] the screen turned: {} degrees{}",
+            turn.0,
+            if turn.1 { ", mirrored" } else { "" }
+        );
+        now.0 = new;
+        now.1 = turn;
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// The processor's cores, for soft_size.
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// The size a picture encoded on the processor goes at: H.264 in software at 1920x1080 keeps a phone's or a small
+/// board's processor busy for 7-10 frames a second (a PinePhone Pro: x264 ultrafast, 170 ms a frame), so it goes at
+/// 720p at most (480p with two cores or fewer), its shape kept; the receiver scales it up. Not for a Miracast sink,
+/// promised its mode's size, nor on the GPU. LUCH_SOFT_HEIGHT overrides the height (0: as it is).
+/// The most the VPU's show sends, kbit/s (LUCH_VPU_KBPS): a phone of its class (a PinePhone Pro) is on a Wi-Fi that
+/// lost a tenth of the datagrams of 20 Mbit/s, and every loss broke the picture until the next IDR.
+fn vpu_kbps() -> u32 {
+    std::env::var("LUCH_VPU_KBPS")
+        .ok()
+        .and_then(|k| k.parse().ok())
+        .filter(|&k: &u32| k >= 500)
+        .unwrap_or(VPU_KBPS)
+}
+const VPU_KBPS: u32 = 8_000;
+
+/// The size the VPU's show goes at, and how.
+struct VpuScreen {
+    size: Size,
+    /// The frames in memory, scaled (and boxed) to `size` on the converter: a receiver of a size of its own, or one
+    /// that cannot decode the screen's.
+    scaled: bool,
+}
+
+/// The largest picture the VPU's memory path keeps up with: `size` scaled down into 1280x720 in its shape, in
+/// whole macroblocks.
+fn boxed_on_vpu(size: Size) -> Size {
+    const MAX: (u32, u32) = (1280, 720);
+    if size.width <= MAX.0 && size.height <= MAX.1 {
+        return size;
+    }
+    let k = f64::min(
+        f64::from(MAX.0) / f64::from(size.width),
+        f64::from(MAX.1) / f64::from(size.height),
+    );
+    whole_macroblocks(Size {
+        width: (f64::from(size.width) * k).round() as u32,
+        height: (f64::from(size.height) * k).round() as u32,
+    })
+}
+
+/// The VPU takes the screen's DMA-BUFs as they are and has no scaler: the picture is the screen's own size (`shared`,
+/// the portal's stream as it stands, or its one output's mode as it stands), whatever the ladder sized it
+/// for, so that the start says the size the encoder makes. Only a receiver that cannot decode that size gets it
+/// scaled down, in memory (the converter scales). Any other encoder, or no portal stream, keeps `size`.
+fn vpu_screen(
+    size: Size,
+    encoding: Encoding,
+    shared: Option<Size>,
+    welcome: &Value,
+    screen: Option<crate::wlrcopy::Screen>,
+    exact: bool,
+) -> VpuScreen {
+    let keep = VpuScreen {
+        size,
+        scaled: false,
+    };
+    if encoding != Encoding::Gst(crate::hantro::ELEMENT) {
+        return keep;
+    }
+    // A receiver told a size of its own (a Cast or AirPlay TV, a Miracast sink, a boxed picture: no `shared`
+    // shape) gets exactly that, the screen in it with bars (turned as it stands): the frames in memory, scaled and
+    // boxed on the converter and the encoder, never the panel's DMA-BUFs, which a TV stretched to its 16:9.
+    // Scaled and boxed in memory the VPU path gives some 8 pictures a second at 1920x1080 and 60 at 1280x720: a TV
+    // that scales whatever it gets (Cast, AirPlay, DLNA) gets 720p of the same shape; a Miracast sink, promised its
+    // mode exactly, keeps it.
+    let Some(shared) = shared else {
+        let size = if exact { size } else { boxed_on_vpu(size) };
+        return VpuScreen { size, scaled: true };
+    };
+    // A picture of the screen's own shape, scaled in memory: in whole macroblocks.
+    let in_memory = VpuScreen {
+        size: whole_macroblocks(size),
+        scaled: true,
+    };
+    if !vpu_dmabuf() {
+        return in_memory;
+    }
+    // The screen's pixels as it stands (its one output's mode, turned by the encoder): the DMA-BUFs' size, not the
+    // portal's (which a scaled desktop gives in its own units: 411x822 for a PinePhone Pro's 720x1440 at 1.75).
+    let screen = match screen {
+        Some(s) => {
+            let (width, height) = s.standing();
+            Size { width, height }
+        }
+        None => shared,
+    };
+    if !decodes(welcome, screen) {
+        return in_memory;
+    }
+    VpuScreen {
+        size: screen,
+        scaled: false,
+    }
+}
+
+/// `size` down to whole macroblocks (16), the shape kept within a macroblock: what the VPU encodes from memory.
+fn whole_macroblocks(size: Size) -> Size {
+    let down = |v: u32| (v / 16 * 16).max(16);
+    Size {
+        width: down(size.width),
+        height: down(size.height),
+    }
+}
+
+/// Whether the receiver's H.264 decoder takes a picture of `size` (its welcome's `max`, either way up); a receiver
+/// that says nothing takes it.
+fn decodes(welcome: &Value, size: Size) -> bool {
+    let Some((w, h)) = welcome["max"]
+        .as_str()
+        .and_then(|m| m.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+    else {
+        return true;
+    };
+    let (long, short) = (w.max(h), w.min(h));
+    size.width.max(size.height) <= long && size.width.min(size.height) <= short
+}
+
+fn soft_size(size: Size, encoding: Encoding, sink: bool, cores: usize) -> Size {
+    // The VPU is hardware: a picture of any size it takes costs the processor nothing more.
+    if sink
+        || encoding == Encoding::Gst(crate::hantro::ELEMENT)
+        || !matches!(encoding, Encoding::Gst(_) | Encoding::Ffmpeg(_))
+    {
+        return size;
+    }
+    let most = match std::env::var("LUCH_SOFT_HEIGHT")
+        .ok()
+        .and_then(|h| h.parse::<u32>().ok())
+    {
+        Some(0) => return size,
+        Some(h) => h,
+        None if cores <= 2 => 480,
+        None => 720,
+    };
+    if size.height <= most {
+        return size;
+    }
+    let even = |v: u64| ((v as u32) / 2 * 2).max(2);
+    Size {
+        width: even(size.width as u64 * most as u64 / size.height as u64),
+        height: even(most as u64),
+    }
+}
+
 /// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
 /// video.
 /// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
@@ -3424,8 +3897,13 @@ fn pipeline(
         pcm, tone, from, ..
     } = sound;
     let on_gpu = pic.encoding == Encoding::Va;
-    // The CPU takes the frames in memory only.
-    let in_memory = in_memory || !on_gpu;
+    let vpu = pic.encoding == Encoding::Gst(crate::hantro::ELEMENT);
+    let portal = matches!(video_in, Some(VideoIn::PipeWire { node, .. }) if !test_node(*node));
+    // The VPU's show takes the portal's DMA-BUFs as they are (vpu_dmabuf); the CPU the frames in memory only.
+    let vpu_dmabuf = vpu && portal && !in_memory && vpu_dmabuf();
+    let in_memory = in_memory || !(on_gpu || vpu_dmabuf);
+    // On a wlroots compositor the VPU's show copies the screen itself, at the screen's rate (wlrcopy.rs).
+    let wlr = vpu_dmabuf && crate::wlrcopy::usable();
     let keepalive = keepalive_ms(steady, pic.fps); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
@@ -3439,6 +3917,18 @@ fn pipeline(
         )
     } else {
         String::new()
+    };
+    // A screen turned on its side (a phone, a tablet: the portal's buffers keep the panel's shape and say how they are
+    // turned): DMA-BUFs are turned by vapostproc, frames in memory by videoflip (turned_in_memory).
+    let scale = if on_gpu
+        && !in_memory
+        && gst::ElementFactory::make("vapostproc")
+            .build()
+            .is_ok_and(|e| e.find_property("video-direction").is_some())
+    {
+        format!("{scale} video-direction=auto")
+    } else {
+        scale
     };
     // The NV12 modifiers vapostproc offers on this GPU (they differ per driver: Intel's tiled ones do not negotiate
     // on AMD and the other way round); a list of the usual ones when its caps say nothing. LUCH_DRM_FORMAT overrides.
@@ -3465,12 +3955,22 @@ fn pipeline(
     // frame is the receiver's size, and a window came out stretched. Not by vapostproc's add-borders: on AMD it cannot
     // work them out for a DMA-BUF output, and paints them green (NV12) or white (RGB).
     let (width, height) = (size.width, size.height);
-    let (capture_caps, fit) = capture_caps(in_memory, on_gpu, virtual_source, width, height);
+    let (capture_caps, fit) = if vpu_dmabuf {
+        (VPU_DMABUF_CAPS.to_string(), String::new())
+    } else {
+        capture_caps(in_memory, on_gpu, virtual_source, width, height)
+    };
+    if vpu && !crate::hantro::register() {
+        return Err("pipeline: the VPU's encoder element is not there".into());
+    }
+    // The portal's frames in memory turned (and for the VPU scaled) on a V4L2 converter.
+    let on_converter = portal && in_memory && pic.encoding != Encoding::Va && converter_turns();
     let encode = match pic.encoding {
         Encoding::Va => format!(
             "{fit}! vapostproc {scale} ! {} ",
             va_caps(&drm, width, height)
         ),
+        _ if vpu && (on_converter || vpu_dmabuf) => vpu_encoder(pic),
         _ => cpu_chain(size, pic),
     };
     let video = match video_in {
@@ -3479,11 +3979,29 @@ fn pipeline(
             "videotestsrc is-live=true pattern=ball ! video/x-raw,width={width},height={height},framerate=30/1 \
              {encode}! appsink name=v sync=false max-buffers=1 drop=true "
         ),
+        Some(VideoIn::PipeWire { .. }) if wlr => format!(
+            "appsrc name={PORTAL_SOURCE} is-live=true format=time do-timestamp=true leaky-type=downstream \
+               max-buffers=1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+               {encode}! appsink name=v sync=false max-buffers=1 drop=true "
+        ),
         Some(VideoIn::PipeWire { fd, node }) => format!(
-            "pipewiresrc {} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
+            "pipewiresrc name={PORTAL_SOURCE} {} path={node} do-timestamp=true always-copy={} keepalive-time={keepalive} \
                ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
-               {encode}! appsink name=v sync=false max-buffers=1 drop=true ",
-            fd.map(|f| format!("fd={f}")).unwrap_or_default()
+               {}{encode}! appsink name=v sync=false max-buffers=1 drop=true ",
+            fd.map(|f| format!("fd={f}")).unwrap_or_default(),
+            // In memory the portal's buffer is copied and given back at once: held for the keepalive and the
+            // encoder, xdg-desktop-portal-wlr (a few buffers) had none left to fill, and the show went on repeating
+            // one picture (a PinePhone Pro, after a minute). DMA-BUFs go on zero copy.
+            in_memory,
+            if vpu_dmabuf {
+                ""
+            } else if on_converter && vpu {
+                TURNED_ON_CONVERTER_BGRX
+            } else if on_converter {
+                TURNED_ON_CONVERTER
+            } else {
+                turned_in_memory(in_memory)
+            }
         ),
         // The X server's picture, in memory as it comes (x11.rs). Screen pixels are square whatever size in mm the
         // monitor says, which is what ximagesrc's pixel aspect ratio is worked out from.
@@ -3554,6 +4072,20 @@ fn pipeline(
             }
         });
     }
+    // For the VPU the converter also scales the screen into the stream's box.
+    let fit_in = vpu.then_some((width as i32, height as i32));
+    turn_with(&p, "turn", "turned", fit_in, v4l2_turner);
+    if wlr {
+        crate::wlrcopy::start(&p, PORTAL_SOURCE);
+    } else {
+        nudge_until_picture(&p, crate::screencopy::nudge);
+        if portal {
+            stream_turned(&p, PORTAL_SOURCE);
+        }
+    }
+    if std::env::var_os("LUCH_STAGE_FPS").is_some() {
+        count_stages(&p);
+    }
     // A window that is closed ends the show (ximagesrc would repeat its last picture).
     if let Some(VideoIn::X11(crate::x11::Grab {
         what: crate::x11::Grabbed::Window(id),
@@ -3563,6 +4095,48 @@ fn pipeline(
         crate::x11::watch(*id, &p);
     }
     Ok(p)
+}
+
+/// LUCH_STAGE_FPS: pictures a second at each stage of the picture's pipeline (the portal's, after the converter,
+/// into and out of the encoder, into the sink), said every 5 s while the pipeline lives. For finding where a show
+/// loses its rate.
+fn count_stages(p: &gst::Pipeline) {
+    use std::sync::atomic::AtomicU32;
+    let stages: [(&str, &str, &str); 5] = [
+        ("portal", PORTAL_SOURCE, "src"),
+        ("converted", "turned", "src"),
+        ("into encoder", "venc", "sink"),
+        ("encoded", "venc", "src"),
+        ("sink", "v", "sink"),
+    ];
+    let counts: Arc<Vec<(&'static str, AtomicU32)>> = Arc::new(
+        stages
+            .iter()
+            .map(|(n, _, _)| (*n, AtomicU32::new(0)))
+            .collect(),
+    );
+    for (i, (_, el, pad)) in stages.iter().enumerate() {
+        let Some(pad) = p.by_name(el).and_then(|e| e.static_pad(pad)) else {
+            continue;
+        };
+        let c = counts.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            c[i].1.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    }
+    let weak = p.downgrade();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if weak.upgrade().is_none() {
+            return;
+        }
+        let line: Vec<String> = counts
+            .iter()
+            .map(|(n, c)| format!("{n} {:.1}", c.swap(0, Ordering::Relaxed) as f64 / 5.0))
+            .collect();
+        eprintln!("[luchd] pictures a second: {}", line.join(", "));
+    });
 }
 
 /// What pipewiresrc is asked for, and what puts it at the receiver's size after it (`fit`, in memory on the GPU; the
@@ -3615,8 +4189,60 @@ fn va_caps(drm: &str, width: u32, height: u32) -> String {
 /// matrix (limited range, what `start.video.color` says; x264enc writes it into the VUI), then encoded by GStreamer's
 /// encoder, or handed as it is to FFmpeg's in `wire`.
 fn cpu_chain(size: Size, pic: Picture) -> String {
+    if pic.encoding == Encoding::Gst(crate::hantro::ELEMENT) {
+        // Scaled with bars into the stream's BGRx by the processor (no converter to do it), the VPU converts.
+        let (width, height) = (size.width, size.height);
+        let scale = if gst::ElementFactory::find("videoconvertscale").is_some() {
+            "videoconvertscale n-threads=4 add-borders=true"
+        } else {
+            "videoscale add-borders=true ! videoconvert n-threads=4"
+        };
+        return format!(
+            "! {scale} ! video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 {}",
+            vpu_encoder(pic)
+        );
+    }
+    let convert = cpu_convert(size);
+    match pic.encoding {
+        Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
+        _ => convert,
+    }
+}
+
+/// `pic` the size of a whole stream `b`'s box, its shape kept: the largest even size within it.
+fn fitted((w, h): (i32, i32), (bw, bh): (i32, i32)) -> (i32, i32) {
+    if w <= 0 || h <= 0 {
+        return (bw, bh);
+    }
+    let even = |v: i64| ((v / 2) * 2).max(2) as i32;
+    if w as i64 * bh as i64 > h as i64 * bw as i64 {
+        (bw / 2 * 2, even(h as i64 * bw as i64 / w as i64))
+    } else {
+        (even(w as i64 * bh as i64 / h as i64), bh / 2 * 2)
+    }
+}
+
+/// H.264 on the VPU (luch-hantro-enc, hantro.rs) after BGRx of any size up to the stream's: placed in its middle
+/// with black bars at `pic.size`, at the show's rate, keyframes when asked as x264enc's.
+fn vpu_encoder(pic: Picture) -> String {
+    let pace = if pic.steady {
+        format!("! videorate drop-only=true max-rate={} ", pic.fps)
+    } else {
+        String::new()
+    };
+    format!(
+        "{pace}! {} name=venc width={} height={} bitrate={} ! video/x-h264,stream-format=byte-stream,alignment=au ",
+        crate::hantro::ELEMENT,
+        pic.size.width,
+        pic.size.height,
+        pic.kbps
+    )
+}
+
+/// cpu_chain's scaling and conversion: what comes out is the stream's I420 at `size` whatever went in.
+fn cpu_convert(size: Size) -> String {
     let (width, height) = (size.width, size.height);
-    let convert = if gst::ElementFactory::find("videoconvertscale").is_some() {
+    if gst::ElementFactory::find("videoconvertscale").is_some() {
         format!(
             "! videoconvertscale n-threads=4 add-borders=true \
              ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry=bt709 "
@@ -3626,10 +4252,6 @@ fn cpu_chain(size: Size, pic: Picture) -> String {
             "! videoscale add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 \
              ! videoconvert n-threads=4 ! video/x-raw,format=I420,colorimetry=bt709 "
         )
-    };
-    match pic.encoding {
-        Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
-        _ => convert,
     }
 }
 
@@ -3745,8 +4367,8 @@ fn vapostproc_nv12_formats() -> Vec<String> {
 
 /// Whether a capture that failed may work with the portal's frames in memory: the compositor's DMA-BUF and
 /// pipewiresrc agreed on no format ("unhandled format": a modifier one side does not know, LUCH-15; "no more input
-/// formats": PipeWire found none both sides take, LUCH-2N), or caps did not negotiate. Not a missing element or a
-/// stream that went away.
+/// formats": PipeWire found none both sides take, LUCH-2N), or caps did not negotiate, or the VPU could not take the
+/// DMA-BUFs. Not a missing element or a stream that went away.
 fn memory_may_help(e: &str) -> bool {
     [
         "unhandled format",
@@ -3754,6 +4376,7 @@ fn memory_may_help(e: &str) -> bool {
         "not-negotiated",
         "not negotiated",
         "could not link",
+        crate::hantro::NO_SUCH_DMABUF,
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -3778,13 +4401,24 @@ fn play_capture<R>(
     let steady = pic.steady;
     // The X server's picture is in memory.
     let x11 = matches!(video_in, Some(VideoIn::X11(_)));
-    let first = in_memory || x11 || portal_in_memory() || pic.encoding != Encoding::Va;
+    // DMA-BUFs first for the GPU's encoder and for the VPU's (into its converter).
+    let zero_copy = match pic.encoding {
+        Encoding::Va => true,
+        Encoding::Gst(e) => e == crate::hantro::ELEMENT && vpu_dmabuf(),
+        _ => false,
+    };
+    let first = in_memory || x11 || portal_in_memory() || !zero_copy;
     let ways: &[bool] = match (video_in.is_some(), first) {
         (true, false) => &[false, true],
         _ => &[first],
     };
     let mut last = String::new();
-    for &in_memory in ways {
+    // A wlroots capture that failed is tried again the same way, with the portal's stream (wlrcopy::usable is false
+    // from then on).
+    let mut ways: Vec<bool> = ways.to_vec();
+    let mut i = 0;
+    while let Some(&in_memory) = ways.get(i) {
+        i += 1;
         let tried = pipeline(
             video_in,
             size,
@@ -3806,6 +4440,10 @@ fn play_capture<R>(
                     eprintln!("[luchd] capture: the DMA-BUF path failed ({last}); the frames come in memory");
                 }
                 return Ok((p, r, in_memory));
+            }
+            Err(e) if e.contains(crate::wlrcopy::FAILED) && !crate::wlrcopy::usable() => {
+                ways.insert(i, in_memory);
+                last = e;
             }
             Err(e) if memory_may_help(&e) => last = e,
             Err(e) => return Err(e),
@@ -4091,6 +4729,19 @@ fn drm_caps_list(formats: Vec<String>) -> String {
     format!("{{{}}}", quoted.join(","))
 }
 
+/// `pts` of a buffer of `sample` as running time, by the sample's segment: an encoder's segment need not start at
+/// its pts' zero (x264enc's after a still screen ran 26 s behind the pipeline's running time: the picture went that
+/// far behind the sound, and its latency read as 6553.5 ms). Without a time segment, `pts` as it is.
+fn running_time(sample: &gst::Sample, pts: Option<gst::ClockTime>) -> Option<gst::ClockTime> {
+    let seg = sample
+        .segment()
+        .and_then(|s| s.downcast_ref::<gst::ClockTime>().cloned());
+    match (seg, pts) {
+        (Some(seg), Some(pts)) => seg.to_running_time(pts).or(Some(pts)),
+        _ => pts,
+    }
+}
+
 /// Microseconds of pipeline running time for `pts`, and capture->now latency in 0.1 ms.
 fn timing(sink: &gst_app::AppSink, pts: Option<gst::ClockTime>) -> (u64, u16) {
     // GstVideoEncoder shifts output PTS by 1000 h so DTS can't go negative; undo it so video and
@@ -4187,6 +4838,226 @@ fn broken_on_purpose(out: &AtomicU64, started: &Start) -> bool {
     out.fetch_add(1, Ordering::Relaxed) >= n
 }
 
+/// The portal's pipewiresrc in a capture pipeline.
+const PORTAL_SOURCE: &str = "pw";
+
+/// How long a show waits for the portal's first picture before it asks the compositor for one (screencopy.rs), how
+/// often it asks again while none comes, and how many times.
+const NUDGE_AFTER: Duration = Duration::from_secs(1);
+const NUDGE_EVERY: Duration = Duration::from_secs(3);
+const NUDGES: u32 = 10;
+
+/// While the portal's source in `p` has sent no picture for NUDGE_AFTER of playing, `nudge` (a capture of our own on
+/// a wlroots compositor, thrown away) every NUDGE_EVERY, NUDGES times at most: xdg-desktop-portal-wlr sends a picture
+/// only when the screen changes, and another client's capture makes it send one. `nudge` saying there is nothing to
+/// ask (no wlr-screencopy: GNOME, KDE) or failing ends it. The picture's path is not touched.
+fn nudge_until_picture(p: &gst::Pipeline, nudge: fn() -> Result<bool, String>) {
+    let Some(pad) = p.by_name(PORTAL_SOURCE).and_then(|s| s.static_pad("src")) else {
+        return;
+    };
+    let came = Arc::new(AtomicBool::new(false));
+    {
+        let came = came.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            came.store(true, Ordering::Release);
+            gst::PadProbeReturn::Remove
+        });
+    }
+    let pipeline = p.downgrade();
+    let spawned = std::thread::Builder::new()
+        .name("luchd-nudge".into())
+        .spawn(move || {
+            let born = std::time::Instant::now();
+            let mut playing: Option<std::time::Instant> = None;
+            let mut asked = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                if came.load(Ordering::Acquire) {
+                    if let (Some(t), true) = (playing, asked > 0) {
+                        eprintln!(
+                            "[luchd] the screen's first picture {} ms after the show began, asked of the compositor {asked} times",
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    return;
+                }
+                let Some(p) = pipeline.upgrade() else { return };
+                // Asked to play: a sink waits for its first picture to get there, and none comes.
+                let is_playing = p.current_state() == gst::State::Playing
+                    || p.pending_state() == gst::State::Playing;
+                drop(p);
+                let Some(t) = playing.or_else(|| is_playing.then(std::time::Instant::now)) else {
+                    if born.elapsed() > Duration::from_secs(30) {
+                        return;
+                    }
+                    continue;
+                };
+                playing = Some(t);
+                if asked >= NUDGES {
+                    return;
+                }
+                if t.elapsed() < NUDGE_AFTER + NUDGE_EVERY * asked {
+                    continue;
+                }
+                asked += 1;
+                match nudge() {
+                    Ok(true) if asked == 1 => eprintln!(
+                        "[luchd] the screen sends no picture yet (a still screen): asked the compositor for one"
+                    ),
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        eprintln!("[luchd] could not ask the compositor for the screen's picture: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] still screen nudge: {e}");
+    }
+}
+
+/// How long a show waits for the screen's first picture before black goes in its place (keep_black_until_picture).
+const STILL_WAIT: Duration = Duration::from_secs(1);
+/// How often the black keyframe goes while the screen sends nothing.
+const STILL_EVERY: Duration = Duration::from_millis(250);
+
+/// One black keyframe at the stream's size, encoded by `pic`'s GStreamer encoder as the show's (its own little
+/// pipeline: nothing of the show's is touched): Y 16, U and V 128, with its parameter sets.
+fn black_keyframe(pic: Picture) -> Result<Vec<u8>, String> {
+    let Encoding::Gst(e) = pic.encoding else {
+        return Err("not GStreamer's encoder".into());
+    };
+    let (w, h) = (pic.size.width, pic.size.height);
+    let desc = format!(
+        "videotestsrc num-buffers=1 pattern=black ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1,\
+         framerate={}/1 {}{}! appsink name=k sync=false",
+        pic.fps.max(1),
+        // The VPU's own chain for it (cpu_chain), else the CPU's encoder after the I420 it takes.
+        if e == crate::hantro::ELEMENT {
+            let _ = crate::hantro::register();
+            cpu_chain(pic.size, pic)
+        } else {
+            cpu_convert(pic.size)
+        },
+        if e == crate::hantro::ELEMENT {
+            String::new()
+        } else {
+            gst_encoder(e, pic)
+        }
+    );
+    let p = gst::parse::launch(&desc)
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let k = p
+        .by_name("k")
+        .and_then(|k| k.downcast::<gst_app::AppSink>().ok())
+        .ok_or("no appsink")?;
+    p.set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let got = k
+        .try_pull_sample(gst::ClockTime::from_seconds(5))
+        .and_then(|s| {
+            s.buffer()
+                .and_then(|b| b.map_readable().ok().map(|m| m.to_vec()))
+        });
+    let _ = p.set_state(gst::State::Null);
+    got.ok_or_else(|| "no black keyframe".into())
+}
+
+/// Between keep_black_until_picture and the screen's pictures: the black goes only before the first of them, and
+/// the screen's go on after the black's timeline.
+#[derive(Default)]
+struct Still {
+    came: AtomicBool,
+    /// Held while a black frame goes, and while the screen's first picture takes over: none goes after it.
+    sent: Mutex<bool>,
+}
+
+impl Still {
+    fn black(&self, send: impl FnOnce()) {
+        let mut sent = self.sent.lock().unwrap();
+        if !self.came.load(Ordering::Acquire) {
+            send();
+            *sent = true;
+        }
+    }
+
+    /// The screen's picture is here. The first after black: the screen's pts are put after the black's (go_on).
+    /// pipewiresrc's run behind the pipeline's running time by as long as the screen sent nothing, so they would go
+    /// back in time by all of it and the receiver would drop every picture until they caught up.
+    fn screen_came(&self, video: &Tx, audio: &Tx) {
+        if self.came.load(Ordering::Acquire) {
+            return;
+        }
+        let sent = self.sent.lock().unwrap();
+        if !self.came.swap(true, Ordering::AcqRel) && *sent {
+            go_on(video, audio);
+        }
+    }
+}
+
+/// A still screen's first picture can be a long time coming: xdg-desktop-portal-wlr (Phosh, Sway) sends one only when
+/// something on the screen changes (55 s on a PinePhone Pro), and a receiver closes a show without pictures (Cast:
+/// screen_closed; DLNA: a stream with nothing in it). After STILL_WAIT without one, a black keyframe of the show's own
+/// encoder goes every STILL_EVERY, its timestamp the show's running time, until the screen's first picture
+/// (`screen_came`): the screen's path, the sound's and the encoder are not touched.
+fn keep_black_until_picture(
+    vsink: &gst_app::AppSink,
+    video: Arc<Tx>,
+    still: Arc<Still>,
+    pic: Picture,
+    need_head: Arc<AtomicBool>,
+) {
+    let sink = vsink.downgrade();
+    let spawned = std::thread::Builder::new()
+        .name("luchd-still".into())
+        .spawn(move || {
+            let t0 = std::time::Instant::now();
+            let mut black: Option<Vec<u8>> = None;
+            let mut told = false;
+            loop {
+                std::thread::sleep(STILL_EVERY);
+                if still.came.load(Ordering::Acquire) {
+                    if told {
+                        eprintln!(
+                            "[luchd] the screen's first picture after {} ms (black until then)",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    return;
+                }
+                let Some(s) = sink.upgrade() else { return };
+                if s.current_state() == gst::State::Null || t0.elapsed() < STILL_WAIT {
+                    continue;
+                }
+                if black.is_none() {
+                    match black_keyframe(pic) {
+                        Ok(k) => black = Some(k),
+                        Err(e) => {
+                            eprintln!("[luchd] no black picture for a still screen: {e}");
+                            return;
+                        }
+                    }
+                }
+                if !told {
+                    told = true;
+                    eprintln!("[luchd] the screen sends no picture yet (a still screen): black in its place");
+                }
+                let pts = s.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+                need_head.store(true, Ordering::Relaxed);
+                if let Some(k) = &black {
+                    still.black(|| video.send_frame(k, F_IDR, pts.useconds(), 0));
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] still screen keeper: {e}");
+    }
+}
+
 /// Hooks the appsinks to the senders; returns the "resend OpusHead" flag (set on every video IDR).
 /// `idr` takes every keyframe request of the session; the encoder asks it once per frame.
 /// Without a "v" sink only audio is wired.
@@ -4232,15 +5103,23 @@ fn wire(
                 gst::PadProbeReturn::Remove
             });
         }
+        let still = Arc::new(Still::default());
+        keep_black_until_picture(vsink, video.clone(), still.clone(), pic, nh.clone());
+        let audio_tx = audio.clone();
         let video = video.clone();
         let idr = idr.clone();
         let started = started.clone();
         let out = AtomicU64::new(0);
+        // LUCH_VIDEO_DUMP=FILE: the stream as sent, access unit after access unit (an encoder looked at on its own).
+        let dump = std::env::var_os("LUCH_VIDEO_DUMP")
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(std::sync::Mutex::new);
         vsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    still.screen_came(&video, &audio_tx);
                     if broken_on_purpose(&out, &started) {
                         started.failed(crate::ladder::FAILED_ON_PURPOSE);
                         return Ok(gst::FlowSuccess::Ok);
@@ -4259,12 +5138,16 @@ fn wire(
                     if key {
                         nh.store(true, Ordering::Relaxed);
                     }
-                    let (pts, lat) = timing(s, buf.pts());
+                    let (pts, lat) = timing(s, running_time(&sample, buf.pts()));
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                     // Started before it goes: what the receiver sees has begun (ladder.rs). Parameter sets alone are
                     // no picture.
                     if key && crate::ladder::has_picture(codec, &map[..]) {
                         started.keyframe();
+                    }
+                    if let Some(f) = dump.as_ref() {
+                        use std::io::Write;
+                        let _ = f.lock().unwrap().write_all(&map);
                     }
                     video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
                     Ok(gst::FlowSuccess::Ok)
@@ -4429,7 +5312,7 @@ fn wire(
                 let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                let (pts, lat) = timing(s, buf.pts());
+                let (pts, lat) = timing(s, running_time(&sample, buf.pts()));
                 if pcm {
                     // Raw PCM: no head, frames of 5 ms, one a datagram.
                     let mut last = last.lock().unwrap();
@@ -5133,6 +6016,10 @@ fn probe_stages(p: &gst::Pipeline) {
             "vapostproc",
             "vah264enc",
             "h264parse",
+            PORTAL_SOURCE,
+            "videoflip",
+            "videoconvert",
+            "venc",
         ]
         .iter()
         .any(|k| name.starts_with(k))
@@ -5144,23 +6031,27 @@ fn probe_stages(p: &gst::Pipeline) {
         };
         let acc = std::sync::Mutex::new((0f64, 0u32, std::time::Instant::now()));
         let el2 = el.clone();
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             if let Some(buf) = info.buffer() {
                 if let (Some(pts), Some(now)) = (buf.pts(), el2.current_running_time()) {
-                    let pts = if pts >= ENC_OFFSET {
-                        pts - ENC_OFFSET
-                    } else {
-                        pts
+                    let seg = pad
+                        .sticky_event::<gst::event::Segment>(0)
+                        .and_then(|e| e.segment().downcast_ref::<gst::ClockTime>().cloned());
+                    let pts = match seg.as_ref().and_then(|s| s.to_running_time(pts)) {
+                        Some(rt) => rt,
+                        None if pts >= ENC_OFFSET => pts - ENC_OFFSET,
+                        None => pts,
                     };
                     let mut a = acc.lock().unwrap();
                     a.0 += now.saturating_sub(pts).nseconds() as f64 / 1e6;
                     a.1 += 1;
                     if a.2.elapsed().as_secs() >= 1 {
                         eprintln!(
-                            "[probe] {:<14} {:6.1} ms  ({} bufs)",
+                            "[probe] {:<14} {:6.1} ms  ({} bufs) {:?}",
                             el2.name(),
                             a.0 / a.1 as f64,
-                            a.1
+                            a.1,
+                            seg.map(|s| (s.start(), s.base(), buf.pts()))
                         );
                         *a = (0.0, 0, std::time::Instant::now());
                     }
@@ -5611,9 +6502,10 @@ pub async fn run(
     };
     if !t.kms && !first.gpu && !SOFTWARE_TOLD.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[luchd] no VA-API {} for the portal's picture here (VA encoders {:?}): encoding H.264 in software ({})",
+            "[luchd] no VA-API {} for the portal's picture here (VA encoders {:?}): encoding H.264 {} ({})",
             t.codec,
             ways.gpu,
+            if first.vpu { "on the VPU" } else { "in software" },
             ways.encoding(first).name(first.codec)
         );
     }
@@ -5668,16 +6560,18 @@ pub async fn run(
     // is made at the receiver's size already.
     // A sink was promised its mode's size exactly, and a Chromecast fills its screen with whatever it gets (a 16:10
     // screen would lose its top and bottom): for both the capture fits the screen into the box with bars instead.
-    let shared = portal
+    // The screen turned into the other shape mid-show (stream_turned) changes it: the show starts again at the new
+    // shape, in the same session.
+    let mut shared = portal
         .0
         .as_ref()
         .and_then(Capture::stream_size)
-        .filter(|_| !virtual_source && t.sink.is_none() && t.cast.is_none());
-    let shaped = |b: Size| match shared {
+        .filter(|_| own_shape(virtual_source, t.sink.is_some(), t.cast.is_some(), t.boxed));
+    let shaped = |b: Size, shared: Option<(i32, i32)>| match shared {
         Some(shared) => fit_shape(b, shared),
         None => b,
     };
-    let size = shaped(size);
+    let mut size = shaped(size, shared);
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -5776,15 +6670,64 @@ pub async fn run(
     let mut same_start = false;
     // When luch-kms was last started again after a crash mid-show (kms_gone).
     let mut kms_again: Option<std::time::Instant> = None;
+    // The show's size at the screen's new shape, after it turned (stream_turned).
+    let mut reshaped: Option<Size> = None;
     let why = 'show: loop {
+        if let Some(next) = reshaped.take() {
+            size = next;
+        }
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
             Ok::<_, End>(Some(loop {
                 let rung = climb.rung();
                 let (codec, encoding) = (rung.codec, ways.encoding(rung));
                 // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
-                let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
-                let kbps = kbps_of(size);
+                let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung), shared));
+                let size = {
+                    let soft = soft_size(size, encoding, t.sink.is_some(), cores());
+                    if soft != size {
+                        eprintln!(
+                            "[luchd] {}: {}x{} on the processor, not {}x{}",
+                            t.name, soft.width, soft.height, size.width, size.height
+                        );
+                    }
+                    soft
+                };
+                // The VPU's DMA-BUF paths have no scaler: the screen goes at its own size (vpu_screen).
+                let vpu = vpu_screen(
+                    size,
+                    encoding,
+                    shared
+                        .filter(|_| source.as_ref().is_some_and(VideoIn::portals))
+                        .map(|(w, h)| Size {
+                            width: w.max(0) as u32,
+                            height: h.max(0) as u32,
+                        }),
+                    &t.welcome,
+                    (encoding == Encoding::Gst(crate::hantro::ELEMENT))
+                        .then(crate::wlrcopy::screen)
+                        .flatten(),
+                    t.sink.is_some(),
+                );
+                if vpu.size != size || vpu.scaled {
+                    eprintln!(
+                        "[luchd] {}: {}",
+                        t.name,
+                        if vpu.scaled {
+                            format!(
+                                "{}x{} on the VPU, the screen scaled and boxed in memory",
+                                vpu.size.width, vpu.size.height
+                            )
+                        } else {
+                            format!("{}x{} on the VPU", vpu.size.width, vpu.size.height)
+                        }
+                    );
+                }
+                let size = vpu.size;
+                let kbps = match kbps_of(size) {
+                    k if encoding == Encoding::Gst(crate::hantro::ELEMENT) => k.min(vpu_kbps()),
+                    k => k,
+                };
                 // A rung of the same codec taking over mid-show goes on in the session as it is: no new start.
                 same_start = same.is_some();
                 let (ready, video, audio) = match same.take() {
@@ -5796,7 +6739,7 @@ pub async fn run(
                         }
                         // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
                         let ready = tokio::select! {
-                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events) => r?,
+                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events, encoding == Encoding::Gst(crate::hantro::ELEMENT)) => r?,
                             () = stopped(&mut ctl) => {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                                 return Ok(None);
@@ -5950,7 +6893,7 @@ pub async fn run(
                 let captured = capture_with(
                     (source.clone(), size, virtual_source, grouped, sound),
                     pic,
-                    false,
+                    vpu.scaled,
                     (video.clone(), audio.clone(), idr.clone()),
                     started.clone(),
                 )
@@ -6081,7 +7024,7 @@ pub async fn run(
                                 Some((next.codec, &ways.name(next)))
                             )
                         );
-                        let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
+                        let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next), shared));
                         eprintln!(
                             "{}",
                             crate::ladder::again_line(
@@ -6379,6 +7322,8 @@ pub async fn run(
         let mut broke: Option<String> = None;
         // luch-kms crashed mid-show and starts again at this rung (kms_gone).
         let mut crashed: Option<String> = None;
+        // The screen turned into the other shape: the show starts again at it (turn_restarts).
+        let mut turned: Option<Size> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
         // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
         let (mut last_frames, mut last_bytes, mut last_lat) = (
@@ -6911,6 +7856,35 @@ pub async fn run(
                         }
                         break Err(pipeline_error(err).into());
                     }
+                    // The screen turned (the VPU's wlroots capture, or the portal's stream): into the other shape, a
+                    // receiver shown the screen's own shape gets a new start at it; a receiver of a size of its own
+                    // gets the picture boxed again in it, as it is.
+                    Some(gst::MessageView::Application(a))
+                        if a.structure().is_some_and(|s| s.name() == crate::wlrcopy::TURNED || s.name() == STREAM_TURNED) =>
+                    {
+                        let s = a.structure().unwrap();
+                        let get = |k: &str| s.get::<i32>(k).unwrap_or(0).max(0) as u32;
+                        let standing = Size { width: get("width"), height: get("height") };
+                        match turn_restarts(shared.is_some(), gs.is_some(), size, standing) {
+                            Turned::Again => {
+                                eprintln!(
+                                    "[luchd] {}: the screen turned: {}x{}, the show starts again at its shape",
+                                    t.name, standing.width, standing.height
+                                );
+                                turned = Some(standing);
+                                break Ok("the screen turned");
+                            }
+                            Turned::Boxed => eprintln!(
+                                "[luchd] {}: the screen turned: {}x{}, boxed in {}x{}",
+                                t.name, standing.width, standing.height, size.width, size.height
+                            ),
+                            Turned::InAGroup => eprintln!(
+                                "[luchd] {}: the screen turned: {}x{}; a group's picture keeps its shape",
+                                t.name, standing.width, standing.height
+                            ),
+                            Turned::Same => {}
+                        }
+                    }
                     Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
                     _ => {}
                 },
@@ -6929,6 +7903,19 @@ pub async fn run(
             carried = Some(i.end().await);
         }
         while kms_died.try_recv().is_ok() {}
+        if let Some(standing) = turned {
+            // The same rung at the screen's new shape: a new start in the same session (new ports, a new key), as
+            // for a rung of another size.
+            // The picture's box turned with it (its pixels kept: 540x1080 goes on as 1080x540), the new shape in it.
+            shared = Some((standing.width as i32, standing.height as i32));
+            let next = shaped(turned_box(size), shared);
+            eprintln!(
+                "{}",
+                crate::ladder::again_line(codec, (next.width, next.height), "the screen turned")
+            );
+            reshaped = Some(next);
+            continue 'show;
+        }
         if let Some(e) = crashed {
             // The same rung goes on in the same start, from a keyframe: the receiver sees a moment's stop.
             eprintln!(
@@ -6974,7 +7961,10 @@ pub async fn run(
                     crate::ladder::refusal_line(last, Some((next.codec, &next_name)))
                 );
                 if crate::ladder::new_start(before, next, t.sizes.as_ref()) {
-                    let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
+                    let next_size = t
+                        .sizes
+                        .as_ref()
+                        .map_or(size, |s| shaped(s.of(next), shared));
                     eprintln!(
                         "{}",
                         crate::ladder::again_line(
@@ -7027,6 +8017,109 @@ pub async fn run(
 
 /// The biggest size inside `the_box` with the shape of `shared` (even sides, as the encoders want), or the box itself
 /// when the shapes already agree within 1%.
+/// Whether the picture goes in the shared screen's own shape (the receiver puts the bars): not for a virtual monitor
+/// (made at the box's size), a Miracast sink (promised its mode's size), a Chromecast (fills its screen with what it
+/// gets) nor a receiver that stretches what it gets over its screen (`boxed`: the old way's AirPlay receivers).
+/// What a turn of the screen mid-show does.
+#[derive(Debug, PartialEq, Eq)]
+enum Turned {
+    /// A receiver shown the screen's own shape, now in the other shape (portrait and landscape): a new start at it.
+    Again,
+    /// A receiver of a size of its own (Cast, AirPlay the old way, Miracast, DLNA): the capture boxes the picture
+    /// again in it, the bars at the sides for a portrait screen, above and below for a landscape one.
+    Boxed,
+    /// A group's timeline is its pipeline's running time, which a new start would begin again: it keeps its shape.
+    InAGroup,
+    /// The same shape as the picture (upright and upside down, or on either side): nothing to do.
+    Same,
+}
+
+/// What the screen standing `standing` (as the capture now gives it) means for a show of `picture`'s size.
+/// `own_shape`: the receiver is shown the screen's own shape (a `shared` size, own_shape).
+fn turn_restarts(own_shape: bool, group: bool, picture: Size, standing: Size) -> Turned {
+    if !own_shape {
+        Turned::Boxed
+    } else if (standing.width > standing.height) == (picture.width > picture.height)
+        || standing.width == 0
+        || standing.height == 0
+    {
+        Turned::Same
+    } else if group {
+        Turned::InAGroup
+    } else {
+        Turned::Again
+    }
+}
+
+/// A picture's box turned into the other shape: its width and height swapped.
+fn turned_box(size: Size) -> Size {
+    Size {
+        width: size.height,
+        height: size.width,
+    }
+}
+
+/// The bus message the portal's stream posts when its picture stands another way (stream_turned): its structure's
+/// name, with `width` and `height` as it stands.
+const STREAM_TURNED: &str = "luch-stream-turned";
+
+/// Watches the portal's stream (pipewiresrc, `name`) for the size it comes at and how it is turned (its
+/// image-orientation, the screen's transform on a phone or tablet: the buffers keep the panel's shape) and posts
+/// STREAM_TURNED whenever the picture as it stands changes shape (portrait and landscape).
+fn stream_turned(p: &gst::Pipeline, name: &str) {
+    let Some(pad) = p.by_name(name).and_then(|e| e.static_pad("src")) else {
+        return;
+    };
+    let bin = p.downgrade();
+    // Its size as it comes, its turn, and the shape last told (landscape or not).
+    let now = Mutex::new((None::<(i32, i32)>, 0u32, None::<bool>));
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        let Some(gst::PadProbeData::Event(ev)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut now = now.lock().unwrap();
+        match ev.view() {
+            gst::EventView::Caps(c) => {
+                now.0 = c.caps().structure(0).and_then(|s| {
+                    Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                });
+            }
+            gst::EventView::Tag(t) => {
+                match t
+                    .tag()
+                    .get::<gst::tags::ImageOrientation>()
+                    .and_then(|o| turn_of(o.get()))
+                {
+                    Some((deg, _)) => now.1 = deg,
+                    None => return gst::PadProbeReturn::Ok,
+                }
+            }
+            _ => return gst::PadProbeReturn::Ok,
+        }
+        let Some((w, h)) = now.0.filter(|&(w, h)| w > 0 && h > 0) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let (w, h) = if now.1 % 180 == 90 { (h, w) } else { (w, h) };
+        let landscape = w > h;
+        if now.2 == Some(landscape) {
+            return gst::PadProbeReturn::Ok;
+        }
+        now.2 = Some(landscape);
+        if let Some(bin) = bin.upgrade() {
+            let msg = gst::Structure::builder(STREAM_TURNED)
+                .field("width", w)
+                .field("height", h)
+                .build();
+            let _ = bin.post_message(gst::message::Application::builder(msg).src(&bin).build());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn own_shape(virtual_source: bool, sink: bool, cast: bool, boxed: bool) -> bool {
+    !virtual_source && !sink && !cast && !boxed
+}
+
 fn fit_shape(the_box: Size, shared: (i32, i32)) -> Size {
     let (w, h) = (shared.0 as f64, shared.1 as f64);
     if w <= 0.0 || h <= 0.0 {
@@ -7136,6 +8229,552 @@ mod tests {
 
     /// LUCH-90..92: only a niri-virtual that has virtual outputs and reaches Niri offers the "virtual" source; a
     /// copy with Windows line ends, an old build, one without the socket, one that hangs do not.
+    /// The capture pipeline's video on the CPU with the portal's stand-in (appsrc: BGRx frames of the screen's own
+    /// size) and the stream at 160x90 I420.
+    fn screen_pipeline() -> (gst::Pipeline, gst_app::AppSrc, gst_app::AppSink) {
+        gst::init().unwrap();
+        let convert = cpu_convert(Size {
+            width: 160,
+            height: 90,
+        });
+        let desc = format!(
+            "appsrc name=pw is-live=true format=time do-timestamp=true \
+               ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+               {}{convert}! appsink name=v sync=false",
+            turned_in_memory(true)
+        );
+        let p = gst::parse::launch(&desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("v")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        (p, src, sink)
+    }
+
+    /// An encoder's pictures go at the pipeline's running time by their segment: x264enc's starts a little before
+    /// its 1000 h shift, and the picture went behind the sound with its latency read as 6553.5 ms.
+    #[test]
+    fn an_encoded_pictures_time_is_its_running_time_by_its_segment() {
+        gst::init().unwrap();
+        let hours = gst::ClockTime::from_seconds(1000 * 3600);
+        let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+        seg.set_start(hours - gst::ClockTime::from_mseconds(89));
+        let caps = gst::Caps::builder("video/x-h264").build();
+        let sample = gst::Sample::builder().caps(&caps).segment(&seg).build();
+        let pts = hours + gst::ClockTime::from_mseconds(24_280);
+        assert_eq!(
+            running_time(&sample, Some(pts)),
+            Some(gst::ClockTime::from_mseconds(24_369))
+        );
+        // No segment: as it is.
+        let bare = gst::Sample::builder().caps(&caps).build();
+        assert_eq!(running_time(&bare, Some(pts)), Some(pts));
+    }
+
+    /// A white `w`x`h` BGRx frame of the screen.
+    fn screen_frame(src: &gst_app::AppSrc, w: usize, h: usize) {
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRx")
+            .field("width", w as i32)
+            .field("height", h as i32)
+            .field("framerate", gst::Fraction::new(0, 1))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        src.set_caps(Some(&caps));
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![255u8; w * h * 4]))
+            .unwrap();
+    }
+
+    /// The last 160x90 I420 sample's luma at (x, y), after `frames` were pushed.
+    fn last_luma(sink: &gst_app::AppSink, x: usize, y: usize) -> u8 {
+        let mut last = None;
+        while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(300)) {
+            last = Some(s);
+        }
+        let s = last.expect("pictures");
+        let b = s.buffer().unwrap().map_readable().unwrap();
+        b[y * 160 + x]
+    }
+
+    #[test]
+    fn a_still_screens_black_is_a_real_black_keyframe_of_the_shows_encoder() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none()
+            || gst::ElementFactory::find("avdec_h264").is_none()
+        {
+            eprintln!("no x264enc or avdec_h264 here: not tried");
+            return;
+        }
+        let pic = Picture {
+            codec: luch_proto::session::AVC,
+            size: Size {
+                width: 320,
+                height: 180,
+            },
+            kbps: 1000,
+            profile: Some("constrained_baseline"),
+            steady: false,
+            fps: 30,
+            encoding: Encoding::Gst("x264enc"),
+        };
+        let k = black_keyframe(pic).unwrap();
+        assert!(
+            crate::ladder::has_picture(pic.codec, &k),
+            "a picture, with its parameter sets"
+        );
+        // Decoded: black (Y 16, U and V 128), not zeros (green).
+        let p = gst::parse::launch(
+            "appsrc name=s caps=video/x-h264,stream-format=byte-stream,alignment=au ! avdec_h264 \
+             ! videoconvert ! video/x-raw,format=I420 ! appsink name=d sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let s = p
+            .by_name("s")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let d = p
+            .by_name("d")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        s.push_buffer(gst::Buffer::from_slice(k)).unwrap();
+        let _ = s.end_of_stream();
+        let out = d
+            .try_pull_sample(gst::ClockTime::from_seconds(5))
+            .expect("decoded");
+        let b = out.buffer().unwrap().map_readable().unwrap();
+        let (y, u) = (b[90 * 320 + 160], b[320 * 180 + 45 * 160 + 80]);
+        assert!(
+            (14..=20).contains(&y) && (120..=136).contains(&u),
+            "black: Y {y} U {u}"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn a_picture_encoded_on_the_processor_goes_at_720p_its_shape_kept() {
+        let s = |width, height| Size { width, height };
+        let x264 = Encoding::Gst("x264enc");
+        assert_eq!(soft_size(s(1920, 1080), x264, false, 6), s(1280, 720));
+        // the old-way AirPlay box and a phone's own portrait shape alike
+        assert_eq!(
+            soft_size(s(540, 1080), Encoding::Ffmpeg("libx264"), false, 6),
+            s(360, 720)
+        );
+        assert_eq!(soft_size(s(1920, 1080), x264, false, 2), s(852, 480));
+        assert_eq!(soft_size(s(1280, 720), x264, false, 6), s(1280, 720));
+        // a Miracast sink keeps its mode; the GPU encodes the full size
+        assert_eq!(soft_size(s(1920, 1080), x264, true, 6), s(1920, 1080));
+        assert_eq!(
+            soft_size(s(1920, 1080), Encoding::Va, false, 6),
+            s(1920, 1080)
+        );
+        // the VPU is hardware too, though a GStreamer element
+        let vpu = Encoding::Gst(crate::hantro::ELEMENT);
+        assert_eq!(soft_size(s(720, 1440), vpu, false, 6), s(720, 1440));
+        assert_eq!(soft_size(s(720, 1440), vpu, false, 2), s(720, 1440));
+    }
+
+    #[test]
+    fn only_what_the_portal_captures_is_offered() {
+        let wlroots = Some(1);
+        assert!(portal_gives("monitor", wlroots));
+        assert!(!portal_gives("window", wlroots));
+        assert!(portal_gives("fast", wlroots));
+        let gnome = Some(1 | 2 | 4);
+        assert!(portal_gives("window", gnome) && portal_gives("virtual", gnome));
+        assert!(
+            portal_gives("window", None),
+            "a portal that cannot be asked"
+        );
+    }
+
+    #[test]
+    fn the_vpu_sends_the_screen_at_its_own_size_as_it_stands() {
+        let s = |width, height| Size { width, height };
+        let vpu = Encoding::Gst(crate::hantro::ELEMENT);
+        // a PinePhone Pro on its side: the portal's stream stands 1440x720, the panel is 720x1440
+        let panel = crate::wlrcopy::Screen {
+            width: 720,
+            height: 1440,
+            turn: 90,
+        };
+        let shared = Some(s(1440, 720));
+        let plain = json!({"max": "1920x1080"});
+        // the ladder's box (540x1080, 1080x540) is not what the encoder makes: the screen's own size as it stands is
+        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1440, 720), false));
+        // a scaled desktop's portal says its own units: the output's pixels are the panel's
+        let v = vpu_screen(
+            s(1080, 540),
+            vpu,
+            Some(s(823, 411)),
+            &plain,
+            Some(panel),
+            false,
+        );
+        assert_eq!(v.size, s(1440, 720));
+        // upright, the panel as it is
+        let upright = crate::wlrcopy::Screen { turn: 0, ..panel };
+        let v = vpu_screen(
+            s(540, 1080),
+            vpu,
+            Some(s(720, 1440)),
+            &plain,
+            Some(upright),
+            false,
+        );
+        assert_eq!((v.size, v.scaled), (s(720, 1440), false));
+        // with no output to ask, the portal's size
+        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, None, false);
+        assert_eq!(v.size, s(1440, 720));
+        // a receiver that cannot decode the screen's size: scaled in memory, at the ladder's size
+        let small = json!({"max": "1280x720"});
+        let v = vpu_screen(s(1080, 540), vpu, shared, &small, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1072, 528), true));
+        // other encoders keep the ladder's size
+        let v = vpu_screen(
+            s(1080, 540),
+            Encoding::Va,
+            shared,
+            &plain,
+            Some(panel),
+            false,
+        );
+        assert_eq!((v.size, v.scaled), (s(1080, 540), false));
+        // a receiver told a size of its own (Cast, AirPlay, DLNA: no shape of the screen's) gets it boxed in memory,
+        // never the panel's portrait DMA-BUFs, and at 720p, which the memory path keeps up with at 60
+        let v = vpu_screen(s(1920, 1080), vpu, None, &plain, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1280, 720), true));
+        // a Miracast sink, promised its mode, keeps it
+        let v = vpu_screen(s(1920, 1080), vpu, None, &plain, Some(panel), true);
+        assert_eq!((v.size, v.scaled), (s(1920, 1080), true));
+        assert_eq!(boxed_on_vpu(s(1280, 720)), s(1280, 720));
+        assert!(decodes(&json!({"max": "1920x1080"}), s(1080, 1920)));
+        assert!(decodes(&Value::Null, s(4000, 4000)));
+        assert_eq!(
+            (panel.standing(), upright.standing()),
+            ((1440, 720), (720, 1440))
+        );
+    }
+
+    #[test]
+    fn a_screen_turned_on_its_side_mid_show_fills_the_frame_and_goes_on() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoconvertscale").is_none() {
+            return;
+        }
+        let (p, src, sink) = screen_pipeline();
+        p.set_state(gst::State::Playing).unwrap();
+        screen_frame(&src, 64, 128);
+        assert!(last_luma(&sink, 5, 45) < 30, "upright: bars at the sides");
+        for _ in 0..3 {
+            screen_frame(&src, 128, 64);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "turned: the picture reaches the sides"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn a_screen_the_portal_says_is_turned_goes_out_turned() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoflip").is_none()
+            || gst::ElementFactory::find("videoconvertscale").is_none()
+        {
+            eprintln!("no videoflip (gst-plugins-good) here: not tried");
+            return;
+        }
+        let (p, src, sink) = screen_pipeline();
+        p.set_state(gst::State::Playing).unwrap();
+        screen_frame(&src, 64, 128);
+        // PipeWire's VideoTransform as pipewiresrc tells it: the panel's upright buffers of a phone on its side.
+        let mut tags = gst::TagList::new();
+        tags.make_mut()
+            .add::<gst::tags::ImageOrientation>(&"rotate-90", gst::TagMergeMode::Replace);
+        assert!(src.send_event(gst::event::Tag::new(tags)));
+        for _ in 0..3 {
+            screen_frame(&src, 64, 128);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "turned: across the whole width, not a portrait box"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
+    /// A still screen: the compositor asked for a picture after NUDGE_AFTER without one and every NUDGE_EVERY after,
+    /// not once the screen's has come; nothing more asked where there is nothing to ask.
+    #[test]
+    fn a_still_screens_compositor_is_asked_for_a_picture_until_one_comes() {
+        use std::sync::atomic::AtomicU32;
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static NOTHING: AtomicU32 = AtomicU32::new(0);
+        fn ask() -> Result<bool, String> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn nothing_to_ask() -> Result<bool, String> {
+            NOTHING.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        gst::init().unwrap();
+        let screen = || {
+            let p = gst::parse::launch(&format!(
+                "appsrc name={PORTAL_SOURCE} is-live=true format=time do-timestamp=true \
+                 caps=video/x-raw,format=BGRx,width=8,height=8,framerate=0/1 ! fakesink sync=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let src = p
+                .by_name(PORTAL_SOURCE)
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            (p, src)
+        };
+        let (p, src) = screen();
+        nudge_until_picture(&p, ask);
+        let (q, _q_src) = screen();
+        nudge_until_picture(&q, nothing_to_ask);
+        p.set_state(gst::State::Playing).unwrap();
+        q.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "not before NUDGE_AFTER");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            ASKED.load(Ordering::SeqCst),
+            1,
+            "after NUDGE_AFTER: {:?}",
+            p.current_state()
+        );
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![0u8; 8 * 8 * 4]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3200));
+        assert_eq!(
+            ASKED.load(Ordering::SeqCst),
+            1,
+            "not once the picture has come"
+        );
+        assert_eq!(
+            NOTHING.load(Ordering::SeqCst),
+            1,
+            "once, where there is nothing to ask"
+        );
+        let _ = p.set_state(gst::State::Null);
+        let _ = q.set_state(gst::State::Null);
+    }
+
+    /// A stand-in for a V4L2 converter's turn: videoflip, set when it is made, and videoconvertscale without borders
+    /// (a converter scales too, to whatever size it is asked for).
+    fn flip_turner((deg, flip): (u32, bool)) -> Option<gst::Element> {
+        let method = match (deg, flip) {
+            (0, false) => "none",
+            (90, false) => "clockwise",
+            (180, false) => "rotate-180",
+            (270, false) => "counterclockwise",
+            _ => "horizontal-flip",
+        };
+        // Turned and converted, as a V4L2 converter does.
+        gst::parse::bin_from_description(
+            &format!("videoflip method={method} ! videoconvertscale add-borders=false"),
+            true,
+        )
+        .ok()
+        .map(|b| b.upcast())
+    }
+
+    #[test]
+    fn a_screens_turn_is_read_as_degrees_and_a_mirror() {
+        assert_eq!(turn_of("rotate-0"), Some((0, false)));
+        assert_eq!(turn_of("rotate-90"), Some((90, false)));
+        assert_eq!(turn_of("rotate-270"), Some((270, false)));
+        assert_eq!(turn_of("flip-rotate-180"), Some((180, true)));
+        assert_eq!(turn_of("rotate-45"), None);
+        assert_eq!(turn_of("sideways"), None);
+    }
+
+    #[test]
+    fn a_turn_into_the_other_shape_starts_again_and_a_fixed_size_boxes_it() {
+        let s = |width, height| Size { width, height };
+        let portrait = s(540, 1080);
+        // a Luch receiver shown the screen's own shape: on its side, a new start at it
+        assert_eq!(
+            turn_restarts(true, false, portrait, s(1440, 720)),
+            Turned::Again
+        );
+        assert_eq!(
+            turn_restarts(true, false, s(1920, 960), s(720, 1440)),
+            Turned::Again
+        );
+        // upside down, or on the other side: the same shape, nothing to do
+        assert_eq!(
+            turn_restarts(true, false, portrait, s(720, 1440)),
+            Turned::Same
+        );
+        assert_eq!(
+            turn_restarts(true, false, s(1440, 720), s(1440, 720)),
+            Turned::Same
+        );
+        // a size nobody knows yet
+        assert_eq!(turn_restarts(true, false, portrait, s(0, 0)), Turned::Same);
+        // Cast, AirPlay the old way, Miracast, DLNA: boxed again in their own size
+        assert_eq!(
+            turn_restarts(false, false, s(1280, 720), s(1440, 720)),
+            Turned::Boxed
+        );
+        assert_eq!(
+            turn_restarts(false, false, s(1280, 720), s(720, 1440)),
+            Turned::Boxed
+        );
+        // a group keeps its shape
+        assert_eq!(
+            turn_restarts(true, true, portrait, s(1440, 720)),
+            Turned::InAGroup
+        );
+        // the box at the new shape: the portrait picture's box turned, the screen on its side in it, and back
+        assert_eq!(fit_shape(turned_box(portrait), (1440, 720)), s(1080, 540));
+        assert_eq!(fit_shape(turned_box(s(1080, 540)), (720, 1440)), portrait);
+        // a 16:10 tablet's landscape picture turned: the portrait screen within the turned box
+        assert_eq!(
+            fit_shape(turned_box(s(1728, 1080)), (1200, 1920)),
+            s(1080, 1728)
+        );
+    }
+
+    /// The portal's stream says its shape as it stands: the panel's portrait buffers, then turned on its side by
+    /// the image-orientation, then upside down (the same shape: nothing said), then back on its side.
+    #[test]
+    fn the_portals_stream_says_when_it_stands_another_shape() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("appsrc").is_none() {
+            eprintln!("no appsrc (gst-plugins-base) here: not tried");
+            return;
+        }
+        let p = gst::parse::launch(
+            "appsrc name=pw is-live=true format=time do-timestamp=true ! fakesink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        stream_turned(&p, "pw");
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let turn = |o: &str| {
+            let mut tags = gst::TagList::new();
+            tags.make_mut()
+                .add::<gst::tags::ImageOrientation>(&o, gst::TagMergeMode::Replace);
+            assert!(src.send_event(gst::event::Tag::new(tags)));
+            for _ in 0..2 {
+                screen_frame(&src, 64, 128);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        for o in ["rotate-0", "rotate-90", "rotate-270", "rotate-180"] {
+            turn(o);
+        }
+        let bus = p.bus().unwrap();
+        let mut said = Vec::new();
+        while let Some(m) = bus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(200),
+            &[gst::MessageType::Application],
+        ) {
+            if let gst::MessageView::Application(a) = m.view() {
+                let st = a.structure().unwrap();
+                if st.name() == STREAM_TURNED {
+                    said.push((
+                        st.get::<i32>("width").unwrap(),
+                        st.get::<i32>("height").unwrap(),
+                    ));
+                }
+            }
+        }
+        let _ = p.set_state(gst::State::Null);
+        assert_eq!(said, vec![(64, 128), (128, 64), (64, 128)]);
+    }
+
+    /// The converter that turns the screen, made again for each turn the portal tells of: mid-show, on its side, then
+    /// upright again, the picture goes on filling the frame, then in its portrait box.
+    #[test]
+    fn a_converter_that_turns_the_screen_is_made_again_when_it_turns() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoflip").is_none()
+            || gst::ElementFactory::find("videoconvertscale").is_none()
+        {
+            eprintln!("no videoflip (gst-plugins-good) here: not tried");
+            return;
+        }
+        assert!(
+            turns_clockwise(flip_turner).unwrap(),
+            "the stand-in turns clockwise"
+        );
+        let convert = cpu_convert(Size {
+            width: 160,
+            height: 90,
+        });
+        let p = gst::parse::launch(&format!(
+            "appsrc name=pw is-live=true format=time do-timestamp=true ! videoconvertscale name=turn add-borders=false \
+             ! capsfilter name=turned caps=video/x-raw,format=I420 {convert}! appsink name=v sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        turn_with(&p, "turn", "turned", None, flip_turner);
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("v")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let turn = |o: &str| {
+            let mut tags = gst::TagList::new();
+            tags.make_mut()
+                .add::<gst::tags::ImageOrientation>(&o, gst::TagMergeMode::Replace);
+            assert!(src.send_event(gst::event::Tag::new(tags)));
+            for _ in 0..3 {
+                screen_frame(&src, 64, 128);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        };
+        turn("rotate-0");
+        assert!(last_luma(&sink, 5, 45) < 40, "upright: a portrait box");
+        turn("rotate-90");
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "on its side: the whole width"
+        );
+        turn("rotate-0");
+        assert!(last_luma(&sink, 5, 45) < 40, "upright again");
+        let _ = p.set_state(gst::State::Null);
+    }
+
     #[test]
     fn the_fast_mode_is_not_offered_where_nouveau_drives_every_screen() {
         let card = |d: &str| ("0x10de".to_string(), d.to_string());
@@ -7367,6 +9006,17 @@ mod tests {
         assert_eq!(fit_shape(b, (3840, 2160)), b);
         // nonsense from the portal changes nothing
         assert_eq!(fit_shape(b, (0, 0)), b);
+    }
+
+    #[test]
+    fn a_receiver_that_stretches_gets_the_box_with_our_bars() {
+        // a Luch receiver or an Apple TV: the phone's portrait shape, the bars theirs
+        assert!(own_shape(false, false, false, false));
+        // XGIMI's old-way AirPlay receiver drew a 720x1440 phone at 1920x1080: it gets the box
+        assert!(!own_shape(false, false, false, true));
+        assert!(!own_shape(false, false, true, false));
+        assert!(!own_shape(false, true, false, false));
+        assert!(!own_shape(true, false, false, false));
     }
 
     #[test]
@@ -7721,6 +9371,11 @@ mod tests {
         assert!(memory_may_help(
             "pipeline: stream error: no more input formats (Some(\"../src/gst/gstpipewiresrc.c(712)\"))"
         ));
+        // The VPU refused the screen's DMA-BUFs (a size it cannot read): through the converter in memory.
+        assert!(memory_may_help(&format!(
+            "pipeline: stream error: {}: a 1080x2340 DMA-BUF is not in whole macroblocks",
+            crate::hantro::NO_SUCH_DMABUF
+        )));
         assert!(!memory_may_help("pipeline: stream error: target not found"));
         assert!(!memory_may_help("pipeline: no element \"vapostproc\""));
     }
@@ -8342,6 +9997,13 @@ mod tests {
             other,
             "portal: org.freedesktop.DBus.Error.InvalidArgs: bad option"
         );
+    }
+    #[test]
+    fn a_portal_without_remote_desktop_still_shares_the_screen() {
+        // Phosh's and Sway's portal (wlr) has ScreenCast but no RemoteDesktop: the screencast alone is asked.
+        assert!(remote_falls_back(NO_SCREENCAST));
+        assert!(remote_falls_back("RemoteDesktop: something else"));
+        assert!(!remote_falls_back(PORTAL_CANCELLED));
     }
 
     #[test]
@@ -9600,11 +11262,11 @@ mod tests {
         });
         let hdr_tv = json!({"hw": {"display": {"hdr": ["hdr10", "hlg"]},
             "video": {AV1: {"10bit": true}, AVC: {"10bit": true}}}});
-        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events)
+        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events, false)
             .await
             .unwrap();
         assert_eq!(port_of(&first, "video_port"), Some(1000));
-        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events)
+        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events, false)
             .await
             .unwrap();
         assert_eq!(port_of(&next, "video_port"), Some(2000));
@@ -9630,17 +11292,66 @@ mod tests {
             &mut start,
             &cmd,
             &mut events,
+            false,
         )
         .await
         .unwrap_err();
         assert!(e.contains("video/hevc"), "{e}");
     }
 
+    /// The VPU's picture scaled into the stream's box by the converter: the largest even size of its shape.
+    #[test]
+    fn the_vpus_dmabuf_caps_are_what_its_element_takes() {
+        gst::init().unwrap();
+        assert!(crate::hantro::register());
+        let caps: gst::Caps = VPU_DMABUF_CAPS.parse().unwrap();
+        assert!(caps.features(0).unwrap().contains("memory:DMABuf"));
+        let sink = gst::ElementFactory::find(crate::hantro::ELEMENT)
+            .unwrap()
+            .static_pad_templates()
+            .into_iter()
+            .find(|t| t.direction() == gst::PadDirection::Sink)
+            .unwrap()
+            .caps();
+        assert!(caps.can_intersect(&sink), "{sink}");
+    }
+
+    #[test]
+    fn a_screen_fits_the_vpus_box() {
+        gst::init().unwrap();
+        assert_eq!(fitted((1440, 720), (1280, 720)), (1280, 640));
+        assert_eq!(fitted((720, 1440), (1280, 720)), (360, 720));
+        assert_eq!(fitted((1920, 1080), (1280, 720)), (1280, 720));
+        assert_eq!(fitted((1366, 768), (1280, 720)), (1280, 718));
+        assert_eq!(fitted((0, 0), (1280, 720)), (1280, 720));
+        let pic = Picture {
+            codec: luch_proto::session::AVC,
+            size: Size {
+                width: 1280,
+                height: 720,
+            },
+            kbps: 4000,
+            profile: None,
+            steady: false,
+            fps: FPS,
+            encoding: Encoding::Gst(crate::hantro::ELEMENT),
+        };
+        let chain = vpu_encoder(pic);
+        assert!(chain.contains("luchhantroh264enc name=venc width=1280 height=720 bitrate=4000"));
+        assert!(chain.contains("alignment=au"));
+        // Without the converter the processor scales into BGRx at the stream's size.
+        assert!(cpu_chain(pic.size, pic).contains("format=BGRx,width=1280,height=720"));
+    }
+
     /// A receiver of ours gets the ladder; any other keeps its one codec: on the GPU, then H.264 on the CPU.
     #[test]
     fn a_receiver_not_of_ours_keeps_its_one_codec() {
         use luch_proto::session::{AV1, AVC, HEVC};
-        let r = |codec, gpu| Rung { codec, gpu };
+        let r = |codec, gpu| Rung {
+            codec,
+            gpu,
+            vpu: false,
+        };
         assert_eq!(
             rungs_for(AV1, &[AV1, HEVC, AVC], &[AV1, AVC], true),
             vec![r(AV1, true), r(AVC, true), r(AVC, false)]
@@ -10233,6 +11944,38 @@ mod tests {
         g.stop();
     }
 
+    /// A still screen's black, then the screen: the screen's pts, which run behind by as long as it sent nothing, go
+    /// on after the black's, and no black goes after the screen's first picture.
+    #[test]
+    fn the_screen_after_a_still_screens_black_goes_on_from_the_blacks_pts() {
+        struct Kept(Mutex<Vec<(Vec<u8>, u64)>>);
+        impl MediaSink for Kept {
+            fn video(&self, d: &[u8], _: bool, pts_us: u64) {
+                self.0.lock().unwrap().push((d.to_vec(), pts_us));
+            }
+            fn audio(&self, _: &[u8], _: u64) {}
+        }
+        let kept = Arc::new(Kept(Mutex::default()));
+        let (video, audio) = (
+            Tx::with(KIND_VIDEO, Out::Sink(kept.clone())),
+            Tx::with(KIND_AUDIO, Out::Sink(kept.clone())),
+        );
+        let still = Still::default();
+        // 55 s of black at the pipeline's running time.
+        for t in [54_500_000u64, 54_750_000, 55_000_000] {
+            still.black(|| video.send_frame(b"black", F_IDR, t, 0));
+        }
+        // The screen's first picture, its pts 55 s behind.
+        still.screen_came(&video, &audio);
+        video.send_frame(b"screen", F_IDR, 200_000, 0);
+        still.black(|| video.send_frame(b"black", F_IDR, 55_250_000, 0));
+        video.send_frame(b"screen", 0, 300_000, 0);
+        let got = kept.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 5, "no black after the screen: {got:?}");
+        assert!(got[3].0 == b"screen" && got[3].1 > 55_000_000, "{got:?}");
+        assert_eq!(got[4].1 - got[3].1, 100_000, "{got:?}");
+    }
+
     /// A new pipeline in a running stream (a same-codec rung, the capture started again after its format was lost):
     /// its pts, which start over, go on after the last ones sent by the time that passed until its first frame, the
     /// picture's and the sound's alike.
@@ -10386,6 +12129,7 @@ mod tests {
         let cpu = Rung {
             codec: AVC,
             gpu: false,
+            vpu: false,
         };
         TEST_SHOWS
             .lock()
@@ -10451,6 +12195,7 @@ mod tests {
             sizes: None,
             niri_virtual: false,
             mirror169: false,
+            boxed: false,
             ws: None,
             cast: None,
             sink: None,
@@ -10678,6 +12423,7 @@ mod x11_show {
                 sizes: None,
                 niri_virtual: false,
                 mirror169: false,
+                boxed: false,
                 ws: None,
                 cast: None,
                 sink: Some(Sink {

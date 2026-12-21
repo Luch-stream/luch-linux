@@ -80,6 +80,11 @@ fn main() {
     }
     let mut media = player::Config::default();
     if let Ok(s) = std::env::var("LUCH_RECV_VIDEO_SINK") {
+        // A sink that fills the screen gets the stream's own pixels: scaled down to the window's box first, a
+        // 720x1440 phone came out 400x800 blown up to the whole screen (--window still sets a box).
+        if s.split_whitespace().any(|p| p == "fullscreen=true") {
+            media.window = None;
+        }
         media.video_sink = s;
     }
     if let Ok(s) = std::env::var("LUCH_RECV_AUDIO_SINK") {

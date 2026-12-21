@@ -22,6 +22,8 @@ pub struct Request {
     pub source: String,
     /// `None` leaves the size to luchd.
     pub size: Option<(u32, u32)>,
+    /// The way picked by hand for this TV (a `cast:`, `airplay:`... id of its row's ways); `None`: luchd's pick.
+    pub way: Option<String>,
 }
 
 /// Several receivers in step, as `MirrorGroup` takes them: the first one shows the picture.
@@ -74,6 +76,8 @@ pub struct SenderSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Mirror(Request),
+    /// Writes the ways picked by hand (a TV's row id and the kind) to the window's ways file.
+    SaveWays(std::collections::HashMap<String, String>),
     /// Stops a show; any member of a group stops the whole group.
     Stop(String),
     /// Gives up an AirPlay TV's code that waits in luchd (CancelPair): nothing else stops.

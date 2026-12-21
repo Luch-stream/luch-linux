@@ -231,6 +231,16 @@ impl Assembler {
                 self.cur = None;
             }
             Some(_) => return out, // a late shard of a frame already given up
+            // A whole frame (or more) that never came: a still screen's frames are one datagram each, and one lost
+            // went unnoticed, the next pictures decoded on a reference that was not there and the damage stayed on
+            // every still part of the picture (P_Skip) until an IDR that nobody asked for.
+            None if self.last_done.is_some_and(|d| h.seq != d.wrapping_add(1)) => {
+                self.lost += h
+                    .seq
+                    .wrapping_sub(self.last_done.unwrap_or(0))
+                    .wrapping_sub(1);
+                self.wait_idr = true;
+            }
             None => {}
         }
         // One buffer for the whole frame, sized by its header (no more than its shards can carry: a forged length
@@ -428,6 +438,30 @@ mod tests {
             "an IDR resumes"
         );
         assert!(a.push(&hdr(6, 0, 1, 1, false), &[6]).frame.is_some());
+    }
+
+    #[test]
+    fn a_whole_frame_lost_between_two_is_a_loss_too() {
+        let mut a = Assembler::new();
+        assert!(a.push(&hdr(1, 0, 1, 1, true), &[1]).frame.is_some());
+        assert!(a.push(&hdr(2, 0, 1, 1, false), &[2]).frame.is_some());
+        // frame 3 (one datagram) never comes: 4 is complete but its reference is gone
+        let r = a.push(&hdr(4, 0, 1, 1, false), &[4]);
+        assert!(r.frame.is_none() && r.want_keyframe);
+        assert_eq!(a.lost, 1);
+        assert!(a.push(&hdr(5, 0, 1, 1, false), &[5]).frame.is_none());
+        assert!(
+            a.push(&hdr(6, 0, 1, 1, true), &[6]).frame.is_some(),
+            "an IDR resumes"
+        );
+        // across the counter's wrap as well
+        let mut a = Assembler::new();
+        assert!(a
+            .push(&hdr(u32::MAX - 1, 0, 1, 1, true), &[1])
+            .frame
+            .is_some());
+        assert!(a.push(&hdr(0, 0, 1, 1, false), &[2]).want_keyframe);
+        assert_eq!(a.lost, 1);
     }
 
     #[test]

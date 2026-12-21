@@ -617,12 +617,14 @@ pub struct Pes {
 }
 
 impl Pes {
-    /// NAL unit types of a video PES (H.264).
+    /// NAL unit types of a video PES (H.264), but SEI (6): x264 (GStreamer's x264enc, FFmpeg's libx264) puts its
+    /// version and settings in the first IDR, which a sink skips.
     pub fn nals(&self) -> Vec<u8> {
         let p = &self.payload;
         (0..p.len().saturating_sub(3))
             .filter(|i| p[*i..*i + 3] == [0, 0, 1])
             .map(|i| p[i + 3] & 0x1f)
+            .filter(|&t| t != 6)
             .collect()
     }
 }
