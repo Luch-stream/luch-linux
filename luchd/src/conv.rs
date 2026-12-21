@@ -1506,6 +1506,18 @@ mod tests {
               "audio": {AAC: {"by": "decoder"}, "audio/opus": {"by": "decoder"}}}}})
     }
 
+    // FFmpeg here decodes no AV1: its bits come from the sequence header's flags in av1C (a GPU's 10-bit AV1 was
+    // read as 8 bits). Made with SVT-AV1: 320x180, 10 bits, 1 s.
+    #[test]
+    fn a_ten_bit_av1_is_read_as_ten_bits_without_a_decoder() {
+        let p = probe(&media("clip-av1-10bit.mp4")).unwrap();
+        let v = p.probe.v.unwrap();
+        assert_eq!(
+            (v.codec.as_str(), v.bits, v.profile.as_str()),
+            ("video/av01", 10, "main10")
+        );
+    }
+
     #[test]
     fn probe_reads_what_is_in_the_file() {
         let p = probe(&media("clip-dts.mkv")).unwrap();
@@ -1588,6 +1600,30 @@ mod tests {
     /// Serves `job` on the loopback, fetches the playlist, the init piece and every piece (in `order`) as a TV
     /// would, and writes them one after the other into a file that is then read back as MP4.
     async fn fetch_all(job: Arc<Job>, order: &[usize]) -> (Probed, Vec<Vec<u8>>, String) {
+        let (back, pieces, list, _) = fetch_all_with_init(job, order).await;
+        (back, pieces, list)
+    }
+
+    /// The bit depth an AV1 stream's sequence header gives, as its MP4 sample entry's av1C box carries it
+    /// (AV1-ISOBMFF 2.3: high_bitdepth, twelve_bit), read without a decoder.
+    fn av1c_bits(init: &[u8]) -> Option<u32> {
+        let at = init.windows(4).position(|w| w == b"av1C")? + 4;
+        let c = init.get(at..at + 3)?;
+        // marker (1) and version (1): 0x81.
+        if c[0] != 0x81 {
+            return None;
+        }
+        Some(match (c[2] & 0x40 != 0, c[2] & 0x20 != 0) {
+            (false, _) => 8,
+            (true, false) => 10,
+            (true, true) => 12,
+        })
+    }
+
+    async fn fetch_all_with_init(
+        job: Arc<Job>,
+        order: &[usize],
+    ) -> (Probed, Vec<Vec<u8>>, String, Vec<u8>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let srv = Server::serve(l).unwrap();
         let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1600,7 +1636,8 @@ mod tests {
         for i in order {
             pieces[*i] = get(&format!("{base}{i}.m4s")).await;
         }
-        let mut all = get(&format!("{base}init.mp4")).await;
+        let init = get(&format!("{base}init.mp4")).await;
+        let mut all = init.clone();
         for p in &pieces {
             all.extend_from_slice(p);
         }
@@ -1608,7 +1645,7 @@ mod tests {
         std::fs::write(&out, &all).unwrap();
         let back = probe(&out).unwrap();
         let _ = std::fs::remove_file(out);
-        (back, pieces, list)
+        (back, pieces, list, init)
     }
 
     /// A converted playlist is served as HLS, and under the name a DLNA TV was told in its DIDL once it is set
@@ -2500,8 +2537,14 @@ mod tests {
             tools.ten_bit
         );
         let n = job.pieces();
-        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        let (back, pieces, _, init) = fetch_all_with_init(job, &(0..n).collect::<Vec<_>>()).await;
         let b = back.probe.v.unwrap();
+        eprintln!(
+            "[luchd] DIAG probe {} {} bits, av1C {:?}",
+            b.codec,
+            b.bits,
+            av1c_bits(&init)
+        );
         assert_eq!((b.codec.as_str(), b.bits), (v.codec.as_str(), v.bits));
         if ten {
             assert_eq!(b.hdr, "hdr10", "HDR kept");

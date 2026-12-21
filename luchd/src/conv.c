@@ -121,6 +121,18 @@ static const char *sound_mime(const AVCodecParameters *p) {
     }
 }
 
+static int bits_of(const AVCodecParameters *p) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(p->format);
+    if (d) return d->comp[0].depth;
+    // AV1 without a decoder here (luchd's FFmpeg has none): MP4's av1C and Matroska's CodecPrivate carry the
+    // sequence header's high_bitdepth and twelve_bit (AV1-ISOBMFF 2.3), after the marker and version byte 0x81.
+    if (p->codec_id == AV_CODEC_ID_AV1 && p->extradata_size >= 4 && p->extradata[0] == 0x81) {
+        uint8_t f = p->extradata[2];
+        return f & 0x40 ? (f & 0x20 ? 12 : 10) : 8;
+    }
+    return p->bits_per_raw_sample > 0 ? p->bits_per_raw_sample : 8;
+}
+
 // hw.play's names of profiles: baseline, main, high, high10, high422, high444 (H.264); main, main10, rext (HEVC);
 // main, high, professional (AV1); 0..3 (VP9).
 static void profile_name(const AVCodecParameters *p, char *out, size_t n) {
@@ -145,7 +157,7 @@ static void profile_name(const AVCodecParameters *p, char *out, size_t n) {
         break;
     case AV_CODEC_ID_AV1:
         switch (p->profile) {
-        case AV_PROFILE_AV1_MAIN: s = p->bits_per_raw_sample > 8 ? "main10" : "main"; break;
+        case AV_PROFILE_AV1_MAIN: s = bits_of(p) > 8 ? "main10" : "main"; break;
         case AV_PROFILE_AV1_HIGH: s = "high"; break;
         case AV_PROFILE_AV1_PROFESSIONAL: s = "professional"; break;
         }
@@ -195,11 +207,6 @@ static const char *container_mime(const AVFormatContext *ic, int webm) {
     return "application/octet-stream";
 }
 
-static int bits_of(const AVCodecParameters *p) {
-    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(p->format);
-    if (d) return d->comp[0].depth;
-    return p->bits_per_raw_sample > 0 ? p->bits_per_raw_sample : 8;
-}
 
 static void hdr_of(const AVStream *st, char *out, size_t n) {
     const AVCodecParameters *p = st->codecpar;
