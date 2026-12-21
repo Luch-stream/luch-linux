@@ -522,6 +522,9 @@ impl From<&str> for End {
 /// Why luch-kms' stream ended (`why`, its last words or how it stopped), as the show's end. Without CAP_SYS_ADMIN it
 /// reads no screen: the person's to set right (LUCH-2B), said with why when the file has it and the kernel ignores it.
 fn kms_end(why: String) -> End {
+    if kms_without_gl(&why) {
+        *KMS_NO_GL.lock().unwrap() = Some(why.clone());
+    }
     let var = |n: &str| std::env::var(n).unwrap_or_default();
     kms_end_in(
         why,
@@ -548,7 +551,35 @@ const KMS_NVIDIA_NO_PLANE: &str =
 
 /// kms_end in an X11 session (`x11`) or another: under X11 luch-kms' NVIDIA note is NVIDIA's X driver, the person's to
 /// choose around, said, and no quiet screen that is off.
+/// luch-kms found no OpenGL ES it can convert the screen with on the GPU that shows it (LUCH-B4: "EGL context
+/// failed" on nouveau, Linux Mint with an Intel and an NVIDIA GPU): remembered for this run of luchd, and the fast
+/// mode's next shows go the screen's other way (main.rs without_kms) instead of failing the same way.
+static KMS_NO_GL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether luch-kms' last words `why` are its GPU's OpenGL ES failing it (kms.c egl_init).
+fn kms_without_gl(why: &str) -> bool {
+    [
+        "EGL init failed",
+        "EGL context failed",
+        "no glEGLImageTargetTexture2DOES",
+    ]
+    .iter()
+    .any(|k| why.contains(k))
+}
+
+/// Why the fast mode cannot run on this computer's GPU, once luch-kms said so in this run (KMS_NO_GL).
+pub fn kms_unusable() -> Option<String> {
+    KMS_NO_GL.lock().unwrap().clone()
+}
+
 fn kms_end_in(why: String, x11: bool) -> End {
+    if kms_without_gl(&why) {
+        return End::Outcome(format!(
+            "the fast mode cannot use this computer's GPU to read the screen ({why}): show again, and the screen goes \
+             through {} instead (the `monitor` mode); a GPU driver with OpenGL ES 3 lets the fast mode work",
+            if x11 { "the X server" } else { "the desktop's screen sharing" }
+        ));
+    }
     if why.contains(KMS_NVIDIA_NO_PLANE) && x11 {
         return End::Outcome(
             "the fast mode cannot read this screen: under X11 NVIDIA's own X driver shows it without the kernel's \
@@ -2874,6 +2905,38 @@ impl Drop for ClosePortal {
             tokio::spawn(async move { c.close().await });
         }
     }
+}
+
+/// Whether a show whose capture would not start again mid-show asks the portal for a new stream: its picture came
+/// from the portal's ScreenCast (or the RemoteDesktop session's), not niri's own output, the X server or the tests'.
+fn portal_again(source: Option<&VideoIn>, capture: &Option<Capture>) -> bool {
+    portal_stream_again(
+        source,
+        matches!(capture, Some(Capture::Cast(..) | Capture::Remote(..))),
+    )
+}
+
+/// portal_again on whether the show's capture is the portal's (`portals`: a ScreenCast or RemoteDesktop session).
+fn portal_stream_again(source: Option<&VideoIn>, portals: bool) -> bool {
+    portals && source.is_some_and(VideoIn::portals)
+}
+
+/// A new ScreenCast stream of the same kind from the portal, for a show whose stream stopped taking a consumer. A
+/// kept choice (restore token) gives the same screen without a dialog; a window, picked each time, asks again.
+async fn stream_again(source: SourceType) -> Result<Capture, String> {
+    let never = tokio::sync::Notify::new();
+    let (sc, session, fd, node, size) = portal(source, &never).await?;
+    Ok(Capture::Cast(sc, session, fd, node, size))
+}
+
+/// Takes what is waiting in a pipeline's bus stream now (what a stopped run posted), and says how many.
+fn drain_bus(bus: &mut gst::bus::BusStream) -> usize {
+    use futures_util::FutureExt;
+    let mut n = 0;
+    while let Some(Some(_)) = bus.next().now_or_never() {
+        n += 1;
+    }
+    n
 }
 
 /// The capture of a show on its route (x11::route): the portal, the X server (LUCH-44: X11 desktops without the ScreenCast
@@ -6619,7 +6682,7 @@ pub async fn run(
             g.primary.offset_ms,
         );
     }
-    let source = portal
+    let mut source = portal
         .0
         .as_ref()
         .map(Capture::video_in)
@@ -6632,6 +6695,9 @@ pub async fn run(
             node: TEST_NODE,
         }));
     let x11_grab = portal.0.as_ref().and_then(Capture::x11).cloned();
+    // A screencast the portal gave mid-show next to a RemoteDesktop session that goes on carrying the input
+    // (stream_again); closed with the show.
+    let mut again = ClosePortal(None);
     let grouped = group.is_some();
     let tone = t.tone;
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
@@ -7232,10 +7298,11 @@ pub async fn run(
         }
         // The capture built again mid-show (with the frames in memory, after its format was lost): this rung's, its
         // encoder watched as before (`started`).
-        let start_capture = |in_memory: bool, started: Arc<Start>| {
+        // `shown`: the portal's stream it was built from, or a new one the portal gave after it would not start again.
+        let start_capture = |shown: Option<VideoIn>, in_memory: bool, started: Arc<Start>| {
             capture_with(
                 (
-                    source.clone(),
+                    shown,
                     size,
                     virtual_source,
                     grouped,
@@ -7338,31 +7405,38 @@ pub async fn run(
                     // on GStreamer's sees the first); luch-kms grabs the scanout itself.
                     let fed = started.given() || t.kms;
                     let ms = rung_from.elapsed().as_millis() as u64;
-                    match first.quiet(ms, screen_state.off() != Some(true) && fed) {
-                        crate::ladder::Verdict::Fine => {}
-                        crate::ladder::Verdict::Nudge => {
-                            eprintln!("[luchd] {}: no first picture from {} after {} ms: a keyframe asked for", t.name, encoding.name(codec), ms);
-                            match (encoding, p.by_name("venc")) {
-                                // GStreamer's encoder is asked directly: luchd's own request is served only as a
-                                // picture comes out of it.
-                                (Encoding::Gst(_), Some(venc)) => {
-                                    venc.send_event(
-                                        gstreamer_video::UpstreamForceKeyUnitEvent::builder()
-                                            .all_headers(true)
-                                            .build(),
-                                    );
+                    let drawn = screen_state.off() != Some(true);
+                    let verdict = first.quiet(ms, drawn && fed);
+                    // Fed and silent: the next rung now, not after every nudge (LUCH-7V).
+                    if let Some(why) = crate::ladder::starved(started.unpictured(), ms).filter(|_| drawn) {
+                        started.no_first_frame(&why);
+                    } else {
+                        match verdict {
+                            crate::ladder::Verdict::Fine => {}
+                            crate::ladder::Verdict::Nudge => {
+                                eprintln!("[luchd] {}: no first picture from {} after {} ms: a keyframe asked for", t.name, encoding.name(codec), ms);
+                                match (encoding, p.by_name("venc")) {
+                                    // GStreamer's encoder is asked directly: luchd's own request is served only as a
+                                    // picture comes out of it.
+                                    (Encoding::Gst(_), Some(venc)) => {
+                                        venc.send_event(
+                                            gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                                                .all_headers(true)
+                                                .build(),
+                                        );
+                                    }
+                                    _ => idr.nudge(),
                                 }
-                                _ => idr.nudge(),
+                                if let Some(k) = &kms {
+                                    k.kick();
+                                }
                             }
-                            if let Some(k) = &kms {
-                                k.kick();
-                            }
+                            crate::ladder::Verdict::Broken => started.no_first_frame(&format!(
+                                "no first picture in {} s with the screen on, {} nudges unanswered",
+                                ms / 1000,
+                                crate::ladder::NUDGES
+                            )),
                         }
-                        crate::ladder::Verdict::Broken => started.no_first_frame(&format!(
-                            "no first picture in {} s with the screen on, {} nudges unanswered",
-                            ms / 1000,
-                            crate::ladder::NUDGES
-                        )),
                     }
                 }
                 _ = second.tick() => {
@@ -7756,42 +7830,81 @@ pub async fn run(
                         // A group is left to end: its timeline is the pipeline's running time, which starts over here.
                         eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
                         let _ = p.set_state(gst::State::Null);
+                        // What the stopped run still said (pipewiresrc's "Internal data stream error" after its
+                        // "unhandled format") is of it, not of the restarted one: it ended the show it had just saved.
+                        let stale = drain_bus(&mut bus);
+                        if stale > 0 {
+                            eprintln!("[luchd] {}: {stale} messages of the stopped capture left behind", t.name);
+                        }
                         // Its running time starts over with it, built again or not: the pts go on from the last.
                         go_on(&video, &audio);
                         let restarted = p.set_state(gst::State::Playing);
                         let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
                         first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
-                        match after_format_lost(restarted.is_ok(), in_memory) {
-                            AfterLoss::Plays => idr.request(),
+                        let after = after_format_lost(restarted.is_ok(), in_memory);
+                        if after == AfterLoss::Plays {
+                            idr.request();
+                        } else {
+                            let _ = p.set_state(gst::State::Null);
+                            let why = restarted.err().map(|e| e.to_string()).unwrap_or_default();
                             // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
-                            AfterLoss::InMemory => {
-                                let _ = p.set_state(gst::State::Null);
-                                eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
+                            let built = if after == AfterLoss::InMemory {
+                                eprintln!("[luchd] {}: the capture would not start again ({why}); building it with the frames in memory", t.name);
                                 let (s, b) = Start::started(&started);
                                 (started, begun) = (s, b);
                                 // Its first picture is waited for from now, not from before the rebuild.
                                 first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
-                                match start_capture(true, started.clone()).await {
-                                    Ok((np, nh, mem)) => {
-                                        (p, need_head, in_memory) = (np, nh, mem);
-                                        bus = p.bus().unwrap().stream();
-                                        idr.request();
-                                        need_head.store(true, Ordering::Relaxed);
-                                    }
-                                    Err(e) => {
-                                        if primary_in {
-                                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                start_capture(source.clone(), true, started.clone())
+                                    .await
+                                    .map_err(|e| format!("{lost}; built again in memory: {e}"))
+                            } else {
+                                Err(format!("{lost}; restart: {why}"))
+                            };
+                            // The compositor's stream itself took no one any more (LUCH-BM: its port refused every format,
+                            // "error set output format: -22"; LUCH-B6: it would not start again): a new one from the
+                            // portal, its kept choice restoring the same screen without a dialog, the frames in memory.
+                            let built = match built {
+                                Err(e) if portal_again(source.as_ref(), &portal.0) => {
+                                    eprintln!("[luchd] {}: {e}; asking the portal for the screen again", t.name);
+                                    match stream_again(t.source).await {
+                                        Ok(c) => {
+                                            source = Some(c.video_in());
+                                            // The dead stream's session closed, but not a RemoteDesktop one: the
+                                            // receiver's input goes on through it.
+                                            let old = if matches!(portal.0, Some(Capture::Cast(..))) {
+                                                portal.0.replace(c)
+                                            } else {
+                                                again.0.replace(c)
+                                            };
+                                            if let Some(old) = old {
+                                                old.close().await;
+                                            }
+                                            let (s, b) = Start::started(&started);
+                                            (started, begun) = (s, b);
+                                            // Its first picture is waited for from now, not from before the rebuild.
+                                            first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
+                                            start_capture(source.clone(), true, started.clone())
+                                                .await
+                                                .map_err(|e2| format!("{e}; with the portal's new stream: {e2}"))
                                         }
-                                        break Err(format!("{lost}; built again in memory: {e}").into());
+                                        Err(pe) => Err(format!("{e}; the portal again: {pe}")),
                                     }
                                 }
-                            }
-                            AfterLoss::Ends => {
-                                if primary_in {
-                                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                r => r,
+                            };
+                            match built {
+                                Ok((np, nh, mem)) => {
+                                    (p, need_head, in_memory) = (np, nh, mem);
+                                    bus = p.bus().unwrap().stream();
+                                    idr.request();
+                                    need_head.store(true, Ordering::Relaxed);
                                 }
-                                let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
-                                break Err(format!("{lost}; restart: {e}").into());
+                                Err(e) => {
+                                    if primary_in {
+                                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                    }
+                                    break Err(e.into());
+                                }
                             }
                         }
                     }
@@ -7992,7 +8105,7 @@ pub async fn run(
     if let Some(n) = nv {
         let _ = n.session.call::<_, _, ()>("Stop", &()).await;
     }
-    if let Some(c) = portal.0.take() {
+    for c in [portal.0.take(), again.0.take()].into_iter().flatten() {
         c.close().await;
     }
     // Answers that came too late for the show: the RemoteDesktop sessions opened for them are closed too.
@@ -8146,10 +8259,19 @@ fn fit_shape(the_box: Size, shared: (i32, i32)) -> Size {
 /// Whether a pipeline error is the capture failing to agree on a format it changed to mid-stream, which starting the
 /// pipeline again (same portal stream) gets past.
 fn format_lost(err: &gst::message::Error) -> bool {
-    let text = format!("{} {:?}", err.error(), err.debug()).to_ascii_lowercase();
-    err.error().matches(gst::StreamError::Format)
-        || text.contains("not-negotiated")
-        || text.contains("negotiation failed")
+    format_lost_words(&format!("{} {:?}", err.error(), err.debug()))
+        || err.error().matches(gst::StreamError::Format)
+}
+
+/// format_lost on an error's words. pipewiresrc before PipeWire 1.6 forgets what it may take once it negotiated,
+/// and answers any new format of the compositor's mid-stream (KWin's after a resize, a window's) with "unhandled
+/// format", a resource error (LUCH-94, gstpipewiresrc.c 1.4 handle_format_change); 1.6 can lose the race between
+/// the format cleared and the new one and stop with not-negotiated (LUCH-B6). Started again it negotiates afresh.
+fn format_lost_words(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["not-negotiated", "negotiation failed", "unhandled format"]
+        .iter()
+        .any(|k| text.contains(k))
 }
 
 /// What a show does once its capture lost its format and was started again (`restarted`: it plays again).
@@ -9092,6 +9214,142 @@ mod tests {
         assert_eq!(after_format_lost(true, true), AfterLoss::Plays);
         assert_eq!(after_format_lost(false, false), AfterLoss::InMemory);
         assert_eq!(after_format_lost(false, true), AfterLoss::Ends);
+    }
+
+    /// LUCH-B4: luch-kms found no OpenGL ES 3 on the GPU that shows the screen (nouveau, on Linux Mint with an Intel
+    /// and an NVIDIA GPU) and the show failed with "EGL context failed" alone. Now said as what it is and where the
+    /// screen goes instead, an outcome (nobody's failure to report); other ends of luch-kms as before.
+    #[test]
+    fn a_gpu_without_opengl_es_for_the_fast_mode_says_so() {
+        for why in [
+            "luch-kms: EGL context failed",
+            "luch-kms: EGL context failed on /dev/dri/renderD129: no OpenGL ES 3 context there (EGL error 0x3009, Mesa Project)",
+            "luch-kms: EGL init failed on /dev/dri/renderD128 (EGL error 0x3001)",
+        ] {
+            assert!(kms_without_gl(why), "{why}");
+            for (x11, way) in [(true, "the X server"), (false, "screen sharing")] {
+                let end = kms_end_in(why.into(), x11);
+                assert!(end.is_outcome(), "{why}");
+                assert!(
+                    end.text().contains(way) && end.text().contains("monitor") && end.text().contains(why),
+                    "{}",
+                    end.text()
+                );
+            }
+        }
+        for not in [
+            "luch-kms stopped sending (failed to fill whole buffer)",
+            "luch-kms: encoder refused: av1_vaapi: Function not implemented",
+        ] {
+            assert!(!kms_without_gl(not), "{not}");
+        }
+    }
+
+    /// LUCH-94: pipewiresrc before PipeWire 1.6 answers any format the compositor changes to mid-stream with
+    /// "unhandled format", a resource error that was not taken for a lost format and ended the show; started again,
+    /// it negotiates afresh (tried on PipeWire 1.4.7 against a source that changes its size). LUCH-B6: 1.6's
+    /// not-negotiated, as before. Not a stream that went away, nor a missing element.
+    #[test]
+    fn a_format_the_compositor_changed_to_mid_stream_starts_the_capture_again() {
+        for lost in [
+            "stream error: unhandled format (Some(\"../src/gst/gstpipewiresrc.c(748): on_state_changed (): /GstPipeline:pipeline2/GstPipeWireSrc:pipewiresrc1\"))",
+            "Internal data stream error. (Some(\"../libs/gst/base/gstbasesrc.c(3187): gst_base_src_loop (): /GstPipeline:pipeline/GstPipeWireSrc:pipewiresrc:\\nstreaming stopped, reason not-negotiated (-4)\"))",
+            "negotiation failed",
+        ] {
+            assert!(format_lost_words(lost), "{lost}");
+        }
+        for not in [
+            "stream error: target not found",
+            "Internal data stream error. (streaming stopped, reason error (-5))",
+            "no element \"vapostproc\"",
+        ] {
+            assert!(!format_lost_words(not), "{not}");
+        }
+    }
+
+    /// LUCH-BM, B6: the compositor's stream took no consumer after it changed its format (started again it would
+    /// not start, built anew in memory its port refused the format, -22): only the portal's streams are asked for
+    /// again, not niri's own output (no fd) nor the tests' screen, and only when the show's capture is the portal's.
+    #[test]
+    fn only_a_portals_stream_is_asked_for_again() {
+        let portal = VideoIn::PipeWire {
+            fd: Some(7),
+            node: 42,
+        };
+        assert!(portal_stream_again(Some(&portal), true));
+        assert!(!portal_stream_again(Some(&portal), false));
+        let niri = VideoIn::PipeWire { fd: None, node: 42 };
+        assert!(!portal_stream_again(Some(&niri), true));
+        assert!(!portal_stream_again(None, true));
+    }
+
+    /// A capture started again after its format was lost: what the stopped run posted (pipewiresrc's "Internal data
+    /// stream error" after its "unhandled format") is taken off the bus first and does not end the restarted show;
+    /// what comes after is still heard.
+    #[test]
+    fn a_stopped_captures_messages_are_left_behind() {
+        use futures_util::FutureExt;
+        gst::init().unwrap();
+        let p = gst::Pipeline::new();
+        let mut bus = p.bus().unwrap().stream();
+        let post = |what: &str| {
+            let _ = p.post_message(gst::message::Error::new(gst::StreamError::Failed, what));
+        };
+        post("stream error: unhandled format");
+        post("Internal data stream error.");
+        assert_eq!(drain_bus(&mut bus), 2);
+        assert_eq!(drain_bus(&mut bus), 0);
+        post("after the restart");
+        let got = bus.next().now_or_never().flatten();
+        match got.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Error(e)) => {
+                assert_eq!(e.error().message(), "after the restart")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What pipewiresrc is asked for, against what compositors offer as pipewiresrc turns their formats into caps
+    /// (gstpipewireformat.c): in memory any size of the shared-memory formats (Mutter's BGRx/BGRA, KWin's, the wlr
+    /// portal's xRGB), never a DMA-BUF one; zero copy any DMA-BUF modifier and no shared memory, which the memory
+    /// path then takes (play_capture). A virtual screen of another size than asked is taken by the second structure.
+    #[test]
+    fn the_caps_asked_agree_with_what_each_compositor_offers() {
+        gst::init().unwrap();
+        let shm = [
+            "video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1,max-framerate=60/1",
+            "video/x-raw,format=BGRA,width=2560,height=1600,framerate=0/1,max-framerate=60/1",
+            "video/x-raw,format=xRGB,width=720,height=1440,framerate=0/1",
+            "video/x-raw,format=RGBx,width=1366,height=768,framerate=60/1",
+        ];
+        let dmabuf = [
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24:0x0100000000000009,width=1920,height=1080,framerate=0/1",
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AR24:0x0200000018601b04,width=2560,height=1440,framerate=0/1",
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24,width=1280,height=720,framerate=0/1",
+        ];
+        let agrees = |asked: &str, offered: &str| {
+            let a: gst::Caps = asked.parse().expect(asked);
+            let o: gst::Caps = offered.parse().expect(offered);
+            a.can_intersect(&o)
+        };
+        for virtual_source in [false, true] {
+            let (memory, _) = capture_caps(true, false, virtual_source, 1920, 1080);
+            let (zero_copy, _) = capture_caps(false, true, virtual_source, 1920, 1080);
+            for o in shm {
+                assert!(agrees(&memory, o), "{memory} / {o}");
+                assert!(!agrees(&zero_copy, o), "{zero_copy} / {o}");
+            }
+            for o in dmabuf {
+                assert!(agrees(&zero_copy, o), "{zero_copy} / {o}");
+                assert!(!agrees(&memory, o), "{memory} / {o}");
+            }
+        }
+        // Square pixels are asked: a compositor's other aspect ratio is not taken in memory.
+        let (memory, _) = capture_caps(true, false, false, 1920, 1080);
+        assert!(!agrees(
+            &memory,
+            "video/x-raw,format=BGRx,width=1920,height=1080,pixel-aspect-ratio=2/1"
+        ));
     }
 
     /// LUCH-3I/3J/3K: "Disconnected: Connection terminated" from pulsesrc ended three shows in a row. Turning "play

@@ -1068,9 +1068,16 @@ impl Luch {
         height: u32,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
-        let source = match without_kms(&source, mirror::kms_missing().is_some()) {
+        let unusable = mirror::kms_unusable();
+        let source = match without_kms(
+            &source,
+            mirror::kms_missing().is_some() || unusable.is_some(),
+        ) {
             Some(portal) => {
-                eprintln!("[luchd] mirror {id}: no luch-kms here, the screen goes through the portal ({portal})");
+                match &unusable {
+                    Some(why) => eprintln!("[luchd] mirror {id}: luch-kms cannot use this GPU ({why}), the screen goes the other way ({portal})"),
+                    None => eprintln!("[luchd] mirror {id}: no luch-kms here, the screen goes through the portal ({portal})"),
+                }
                 portal.to_string()
             }
             None => source,
@@ -10850,6 +10857,24 @@ fn command(args: &[String]) -> Run {
     }
 }
 
+/// What luchd says when it was started as root without a session bus of root's own (`euid`, the session bus address
+/// in the environment, whether /run/user/<euid>/bus is there): it serves one user's desktop session (its D-Bus, its
+/// screen through the portal, its sound), and as root it finds none (LUCH-B9: "Failed to connect to address
+/// unix:path=/run/user/0/bus"). Root with a session of its own (a kiosk logged in as root) is served.
+fn root_without_session(euid: u32, bus: Option<&str>, run_bus: bool) -> Option<String> {
+    if euid != 0 || run_bus || bus.is_some_and(|b| !b.trim().is_empty()) {
+        return None;
+    }
+    Some(
+        "luchd: started as root, which has no desktop session here: luchd serves the desktop of the user who is \
+         logged in (that user's D-Bus, screen and sound). Run it as that user, without sudo: \
+         `systemctl --user start luchd` (or `systemctl --user enable --now luchd` to have it start with the \
+         session), or `luchd` in a terminal of the desktop. The fast mode (luch-kms) asks for root itself when it \
+         is set up."
+            .into(),
+    )
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // The command line first: `luchd --version` next to a running luchd must not touch the session it serves.
     match command(&std::env::args().skip(1).collect::<Vec<_>>()) {
@@ -10863,6 +10888,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("{s}");
             std::process::exit(2);
         }
+    }
+    // As root (sudo luchd) there is no session to serve: said as that, not sent as a failure (LUCH-B9).
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let run_bus = std::path::Path::new(&format!("/run/user/{euid}/bus")).exists();
+    if let Some(words) = root_without_session(euid, bus.as_deref(), run_bus) {
+        eprintln!("{words}");
+        std::process::exit(2);
     }
     // Before any thread: DISPLAY is set for the whole process.
     x11::guess_display();
@@ -11567,6 +11601,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// LUCH-B9: `sudo luchd` looked for /run/user/0/bus and was reported as a failure. As root without a session
+    /// of root's own it says how to run it instead; root logged into a desktop (a bus address, or its runtime bus)
+    /// and every other user are served as before.
+    #[test]
+    fn luchd_as_root_without_a_session_says_how_to_run_it() {
+        let words = super::root_without_session(0, None, false).expect("words for root");
+        assert!(words.contains("systemctl --user start luchd"), "{words}");
+        assert!(words.contains("without sudo"), "{words}");
+        assert!(super::root_without_session(0, Some(""), false).is_some());
+        assert_eq!(
+            super::root_without_session(0, Some("unix:path=/run/user/0/bus"), false),
+            None
+        );
+        assert_eq!(super::root_without_session(0, None, true), None);
+        assert_eq!(super::root_without_session(1000, None, false), None);
+    }
+
     #[test]
     fn the_fast_mode_without_luch_kms_goes_through_the_portal() {
         assert_eq!(super::without_kms("fast", true), Some("monitor"));
