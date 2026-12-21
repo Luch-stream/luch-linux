@@ -465,7 +465,7 @@ fn picture(
             if let Some((h, data)) = Header::parse(&buf[..n]) {
                 let r = asm.push(&h, data);
                 if let Some(f) = r.frame {
-                    player.push(&f.data, f.pts_us);
+                    player.push_frame(&f.data, f.pts_us, f.idr);
                     pushed += 1;
                     tick.frames += 1;
                     tick.host_sum += f.host as u64;

@@ -89,6 +89,11 @@ async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
 /// `card`: the sound is played by the model sound card (dac.rs), 5 ms every 5 ms of the wall clock, as a real one
 /// would; a fakesink takes it as fast as it comes.
 async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
+    tv_shown_by(answer, prefer_pcm, card, "fakesink").await
+}
+
+/// A TV whose picture goes to `video_sink`.
+async fn tv_shown_by(answer: Option<Answer>, prefer_pcm: bool, card: bool, video_sink: &str) -> Tv {
     let dir = std::env::temp_dir().join(format!("luch-recv-test-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
     let person = Arc::new(Person {
@@ -106,7 +111,7 @@ async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
             plain_port: 0,
             tls_port: 0,
             media: Arc::new(player::Gst::new(player::Config {
-                video_sink: "fakesink".into(),
+                video_sink: video_sink.into(),
                 audio_sink: if card {
                     "appsink caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 \
                      max-buffers=4 drop=false"
@@ -845,6 +850,54 @@ async fn an_av1_picture_is_decoded_and_announced() {
     assert_eq!(s["lost"], 0, "{s}");
     // The pictures keep their timestamps through the decoder: how long each took is known.
     assert!(s["decode_ms"].as_f64().unwrap() > 0.0, "{s}");
+}
+
+/// A decoder slower than the stream (a busy CI runner, a slow processor): the units it has no room for are left out
+/// until a key frame, which is asked for, and the session goes on. It once failed ("Failed to decode frame",
+/// decoder_failed): appsrc's leaky queue threw out its oldest unit without a word and AV1 decoded the next on a reference
+/// that was not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoder_behind_skips_to_a_key_frame_and_goes_on() {
+    if !luch_recv::player::decoders()
+        .iter()
+        .any(|d| d.mime == "video/av01")
+    {
+        return eprintln!("skipped: no AV1 decoder here (va, nvcodec, dav1d or aom)");
+    }
+    let Some(frames) = av1(45) else {
+        return;
+    };
+    // 100 ms a picture against one every 33 ms: the decoder's queue fills within the first key frame's interval.
+    let mut tv = tv_shown_by(None, false, false, "identity sleep-time=100000 ! fakesink").await;
+    let me = Laptop::new();
+    drop(pair(&mut tv, &me).await);
+    let mut c = Channel::tls(tv.running.tls_port, &me).await;
+    c.hello(1, false).await;
+    c.until("welcome").await;
+    c.send(json!({"t": "start", "mode": "mirror",
+        "video": {"codec": "video/av01", "width": 320, "height": 240, "fps": 30}}))
+        .await;
+    let ready = c.until("ready").await;
+    let mut video = Media::new(&ready, "video_port");
+    for (f, key) in &frames {
+        video.send(KIND_VIDEO, if *key { F_IDR } else { 0 }, f);
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let (mut asked, mut dropped, mut shown) = (false, 0, 0);
+    timeout(Duration::from_secs(10), async {
+        while !(asked && dropped > 0 && shown > 0) {
+            let v = c.recv().await.expect("the session goes on");
+            assert_ne!(v["t"], "stop", "{v}");
+            asked |= v["t"] == "keyframe";
+            if v["t"] == "stats" {
+                dropped += v["dropped"].as_u64().unwrap();
+                shown += v["fps"].as_u64().unwrap();
+                assert_eq!(v["lost"], 0, "{v}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("asked {asked}, dropped {dropped}, shown {shown}"));
 }
 
 /// Redundant sound, sealed: the welcome says copies are read, and a frame lost on the way is played from its copy in
