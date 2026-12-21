@@ -28,33 +28,33 @@ pub struct Slot {
     shown: Mutex<Option<u64>>,
 }
 
-/// The words for `why`, in the desktop's language (`locale` as LANGUAGE/LC_* name it: en, ru, uk, it), about
-/// `who`, the sender's name. As the Android receiver's no_picture_* strings.
+/// The languages bundled in (lang/*.ftl): code and file, English first.
+pub const LANGUAGES: luch_i18n::Languages = &[
+    ("en", include_str!("../lang/en.ftl")),
+    ("ru", include_str!("../lang/ru.ftl")),
+    ("uk", include_str!("../lang/uk.ftl")),
+    ("it", include_str!("../lang/it.ftl")),
+];
+
+fn catalog() -> &'static luch_i18n::Catalog {
+    static CATALOG: std::sync::LazyLock<luch_i18n::Catalog> =
+        std::sync::LazyLock::new(|| luch_i18n::Catalog::new(LANGUAGES));
+    &CATALOG
+}
+
+/// The words for `why`, in the desktop's language (`locale` as LANGUAGE/LC_* name it; lang/*.ftl has en, ru, uk,
+/// it, the others get English), about `who`, the sender's name. As the Android receiver's no_picture_* strings.
 pub fn words(locale: &str, why: Why, who: &str) -> String {
-    let lang = locale.get(..2).unwrap_or("");
-    let t = match (lang, why) {
-        ("ru", Why::AppHidden) => "{} показывает одно приложение, а его нет на экране. Откройте его там, чтобы увидеть здесь.",
-        ("ru", Why::ScreenOff) => "Экран {} выключен. Включите его, чтобы увидеть здесь.",
-        ("ru", Why::NotMade) => "Звук от {} идёт, но изображение там не создаётся. Остановите показ там и начните снова.",
-        ("ru", Why::NotArriving) => "Звук от {} идёт, а изображение до этого компьютера не доходит: его теряет сеть. Попробуйте другую Wi-Fi или поставьте их ближе.",
-        ("ru", Why::Unknown) => "Звук от {} идёт, изображения пока нет. Если оно не появится, остановите показ там и начните снова.",
-        ("uk", Why::AppHidden) => "{} показує один застосунок, а його немає на екрані. Відкрийте його там, щоб побачити тут.",
-        ("uk", Why::ScreenOff) => "Екран {} вимкнено. Увімкніть його, щоб побачити тут.",
-        ("uk", Why::NotMade) => "Звук від {} іде, але зображення там не створюється. Зупиніть показ там і почніть знову.",
-        ("uk", Why::NotArriving) => "Звук від {} іде, а зображення до цього комп'ютера не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче.",
-        ("uk", Why::Unknown) => "Звук від {} іде, зображення поки немає. Якщо воно не з'явиться, зупиніть показ там і почніть знову.",
-        ("it", Why::AppHidden) => "{} condivide una sola app, e quell'app non è sul suo schermo. Aprila lì per vederla qui.",
-        ("it", Why::ScreenOff) => "Lo schermo di {} è spento. Accendilo per vederlo qui.",
-        ("it", Why::NotMade) => "Arriva l'audio da {}, ma l'immagine non viene creata. Ferma la trasmissione lì e riavviala.",
-        ("it", Why::NotArriving) => "Arriva l'audio da {}, ma la sua immagine non raggiunge questo computer: la rete la perde. Prova un'altra Wi-Fi o avvicina i due dispositivi.",
-        ("it", Why::Unknown) => "Arriva l'audio da {}, ma ancora nessuna immagine. Se non arriva, ferma la trasmissione lì e riavviala.",
-        (_, Why::AppHidden) => "{} shares one app, and that app is not on its screen. Open it there to see it here.",
-        (_, Why::ScreenOff) => "The screen of {} is off. Turn it on to see it here.",
-        (_, Why::NotMade) => "Sound comes from {}, but it makes no picture. Stop the show there and start it again.",
-        (_, Why::NotArriving) => "Sound comes from {}, but its picture does not reach this computer. The network drops it: try another Wi-Fi, or bring the two closer.",
-        (_, Why::Unknown) => "Sound comes from {}, but no picture yet. If it does not come, stop the show there and start it again.",
-    };
-    t.replace("{}", who)
+    let c = catalog();
+    let lang = c.of_locale(locale);
+    let who = [("who", who)];
+    match why {
+        Why::AppHidden => c.text(lang, "no-picture-app-hidden", &who),
+        Why::ScreenOff => c.text(lang, "no-picture-screen-off", &who),
+        Why::NotMade => c.text(lang, "no-picture-not-made", &who),
+        Why::NotArriving => c.text(lang, "no-picture-not-arriving", &who),
+        Why::Unknown => c.text(lang, "no-picture-unknown", &who),
+    }
 }
 
 /// The language of messages, as gettext picks it: LANGUAGE's first unless the locale is C, else LC_ALL,
@@ -281,6 +281,78 @@ mod tests {
     /// Five seconds on: the judge's clock is the session's, so the test moves the start back.
     fn age(w: &mut Watch) {
         w.started -= std::time::Duration::from_millis(5200);
+    }
+
+    /// The old words (a one-off check, issue #31) for `why`, in the desktop's language (`locale` as LANGUAGE/LC_* name it: en, ru, uk, it), about
+    /// `who`, the sender's name. As the Android receiver's no_picture_* strings.
+    fn old_words(locale: &str, why: Why, who: &str) -> String {
+        let lang = locale.get(..2).unwrap_or("");
+        let t = match (lang, why) {
+            ("ru", Why::AppHidden) => "{} показывает одно приложение, а его нет на экране. Откройте его там, чтобы увидеть здесь.",
+            ("ru", Why::ScreenOff) => "Экран {} выключен. Включите его, чтобы увидеть здесь.",
+            ("ru", Why::NotMade) => "Звук от {} идёт, но изображение там не создаётся. Остановите показ там и начните снова.",
+            ("ru", Why::NotArriving) => "Звук от {} идёт, а изображение до этого компьютера не доходит: его теряет сеть. Попробуйте другую Wi-Fi или поставьте их ближе.",
+            ("ru", Why::Unknown) => "Звук от {} идёт, изображения пока нет. Если оно не появится, остановите показ там и начните снова.",
+            ("uk", Why::AppHidden) => "{} показує один застосунок, а його немає на екрані. Відкрийте його там, щоб побачити тут.",
+            ("uk", Why::ScreenOff) => "Екран {} вимкнено. Увімкніть його, щоб побачити тут.",
+            ("uk", Why::NotMade) => "Звук від {} іде, але зображення там не створюється. Зупиніть показ там і почніть знову.",
+            ("uk", Why::NotArriving) => "Звук від {} іде, а зображення до цього комп'ютера не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче.",
+            ("uk", Why::Unknown) => "Звук від {} іде, зображення поки немає. Якщо воно не з'явиться, зупиніть показ там і почніть знову.",
+            ("it", Why::AppHidden) => "{} condivide una sola app, e quell'app non è sul suo schermo. Aprila lì per vederla qui.",
+            ("it", Why::ScreenOff) => "Lo schermo di {} è spento. Accendilo per vederlo qui.",
+            ("it", Why::NotMade) => "Arriva l'audio da {}, ma l'immagine non viene creata. Ferma la trasmissione lì e riavviala.",
+            ("it", Why::NotArriving) => "Arriva l'audio da {}, ma la sua immagine non raggiunge questo computer: la rete la perde. Prova un'altra Wi-Fi o avvicina i due dispositivi.",
+            ("it", Why::Unknown) => "Arriva l'audio da {}, ma ancora nessuna immagine. Se non arriva, ferma la trasmissione lì e riavviala.",
+            (_, Why::AppHidden) => "{} shares one app, and that app is not on its screen. Open it there to see it here.",
+            (_, Why::ScreenOff) => "The screen of {} is off. Turn it on to see it here.",
+            (_, Why::NotMade) => "Sound comes from {}, but it makes no picture. Stop the show there and start it again.",
+            (_, Why::NotArriving) => "Sound comes from {}, but its picture does not reach this computer. The network drops it: try another Wi-Fi, or bring the two closer.",
+            (_, Why::Unknown) => "Sound comes from {}, but no picture yet. If it does not come, stop the show there and start it again.",
+        };
+        t.replace("{}", who)
+    }
+
+    #[test]
+    fn the_files_say_what_the_code_said() {
+        for locale in [
+            "en_US.UTF-8",
+            "ru_RU.UTF-8",
+            "uk",
+            "uk_UA",
+            "it_IT",
+            "it",
+            "de_DE",
+            "",
+            "C",
+        ] {
+            for w in [
+                Why::AppHidden,
+                Why::ScreenOff,
+                Why::NotMade,
+                Why::NotArriving,
+                Why::Unknown,
+            ] {
+                assert_eq!(
+                    words(locale, w, "Pixel 9"),
+                    old_words(locale, w, "Pixel 9"),
+                    "{locale} {w:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_has_every_text_with_the_same_arguments() {
+        luch_i18n::check::complete(LANGUAGES);
+    }
+
+    #[test]
+    fn the_code_and_english_name_the_same_texts() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert_eq!(
+            luch_i18n::check::ids_in_code(&src, &["c.text(lang, \""]),
+            luch_i18n::check::english_ids(LANGUAGES)
+        );
     }
 
     #[test]
