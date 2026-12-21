@@ -73,6 +73,12 @@ impl Default for About {
 pub trait VideoOut: Send {
     /// One access unit (Annex B for H.264 and HEVC, a temporal unit for AV1) with the sender's pts (µs, wrapping).
     fn push(&self, au: &[u8], pts_us: u32);
+    /// `push`, told whether the unit is a key frame (IDR): a media that may have to leave units out (a decoder
+    /// behind) leaves out what follows until the next one, as a picture decoded on a missing reference is damaged
+    /// (H.264, HEVC) or refused (AV1: the decoder fails).
+    fn push_frame(&self, au: &[u8], pts_us: u32, _idr: bool) {
+        self.push(au, pts_us)
+    }
     /// The first failure: its message, and whether it was the person closing the picture (no failure then).
     fn error(&self) -> Option<(String, bool)>;
     fn shown(&self) -> &Shown;

@@ -106,11 +106,16 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<(String, bool)> {
     Some((e.error().to_string(), from_sink))
 }
 
+/// The decoder's queue: more units waiting than this, and it is behind (a slow processor, a machine busy elsewhere).
+const QUEUED: u64 = 8;
+
 pub struct Video {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     pub shown: Arc<Shown>,
     codec: &'static str,
+    /// A unit was left out with the decoder behind: nothing goes in until a key frame, which is asked for.
+    behind: AtomicBool,
 }
 
 impl Video {
@@ -137,8 +142,8 @@ impl Video {
         // The decoder is named, not left to decodebin: a hardware one wins over a software one of a higher rank
         // (dav1d's is above the VA-API AV1 decoder's).
         let desc = format!(
-            "appsrc name=src is-live=true format=time do-timestamp=true block=false max-bytes=0 max-buffers=8 \
-             leaky-type=downstream ! {parse} ! {name} name=dec ! videoconvert ! {fit_to}{sink} name=sink sync=false",
+            "appsrc name=src is-live=true format=time do-timestamp=true block=false max-bytes=0 max-buffers={QUEUED} \
+             ! {parse} ! {name} name=dec ! videoconvert ! {fit_to}{sink} name=sink sync=false",
             name = dec.name,
             sink = cfg.video_sink
         );
@@ -190,7 +195,29 @@ impl Video {
             src,
             shown,
             codec: CODECS.iter().find(|c| c.0 == codec).map_or("", |c| c.0),
+            behind: AtomicBool::new(false),
         })
+    }
+
+    /// A unit, unless the decoder is behind. The queue is bounded here and not by appsrc's leaky queue: that one
+    /// left out a unit without a word, the next ones decoded on a reference that was not there, and an AV1 decoder
+    /// failed the session ("Failed to decode frame"). A unit left out here leaves out the ones after it until a key
+    /// frame (asked for: `wants_keyframe`); a key frame always goes in.
+    pub fn push_frame(&self, au: &[u8], idr: bool) {
+        if idr {
+            if self.behind.swap(false, Ordering::Relaxed) {
+                eprintln!("[luch-recv] picture: the decoder goes on from a key frame");
+            }
+        } else if self.behind.load(Ordering::Relaxed) {
+            return;
+        } else if self.src.current_level_buffers() >= QUEUED {
+            eprintln!(
+                "[luch-recv] picture: the decoder is {QUEUED} frames behind; none until a key frame"
+            );
+            self.behind.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.push(au);
     }
 
     pub fn push(&self, au: &[u8]) {
@@ -313,6 +340,12 @@ impl Media for Gst {
 impl VideoOut for Video {
     fn push(&self, au: &[u8], _pts_us: u32) {
         Video::push(self, au)
+    }
+    fn push_frame(&self, au: &[u8], _pts_us: u32, idr: bool) {
+        Video::push_frame(self, au, idr)
+    }
+    fn wants_keyframe(&self) -> bool {
+        self.behind.load(Ordering::Relaxed)
     }
     fn error(&self) -> Option<(String, bool)> {
         Video::error(self)
