@@ -406,6 +406,8 @@ pub struct Start {
     dry: AtomicU32,
     /// A picture was given to the encoder (on the paths that tell: wire's FFmpeg encoders).
     given: AtomicBool,
+    /// Pictures given before a first one came out (starved).
+    unpictured: AtomicU32,
     /// A real first picture went out (a keyframe with a picture in it, not only parameter sets, nor the end of the
     /// wait for one).
     pictured: AtomicBool,
@@ -428,6 +430,7 @@ impl Start {
             failures: AtomicU32::new(0),
             dry: AtomicU32::new(0),
             given: AtomicBool::new(false),
+            unpictured: AtomicU32::new(0),
             pictured: AtomicBool::new(false),
             fail_after: n,
         };
@@ -457,6 +460,9 @@ impl Start {
     /// A picture went into the encoder: after the start, STALL_FRAMES of them in a row without one out break it.
     pub fn fed(&self) {
         self.given.store(true, Ordering::Relaxed);
+        if !self.pictured() {
+            self.unpictured.fetch_add(1, Ordering::Relaxed);
+        }
         if self.begun() != Begun::Started {
             return;
         }
@@ -538,6 +544,11 @@ impl Start {
         self.given.load(Ordering::Relaxed)
     }
 
+    /// How many pictures went into the encoder before its first one came out (all of them while none has).
+    pub fn unpictured(&self) -> u32 {
+        self.unpictured.load(Ordering::Relaxed)
+    }
+
     /// No first picture after every nudge (`FirstFrame`): a refusal while the start still waits, a break after it;
     /// either way the ladder's next rung.
     pub fn no_first_frame(&self, e: &str) {
@@ -565,6 +576,19 @@ pub const FIRST_FRAME_MS: u64 = 3000;
 /// Between nudges, and how many before the encoder counts as broken.
 pub const NUDGE_EVERY_MS: u64 = 2000;
 pub const NUDGES: u32 = 3;
+
+/// Pictures in, none out, and how long after the rung's start, that make an encoder with no first picture broken
+/// without waiting for every nudge: the FFmpeg encoders here keep no picture back (async_depth 1, no B-frames,
+/// no lookahead), so one fed this many and still silent will not answer a nudge either. LUCH-7V: h264_vaapi on an
+/// Intel GPU under KWin took the portal's pictures for 9 s and gave none, every show; x264enc after it at once.
+pub const STARVED_PICTURES: u32 = 24;
+pub const STARVED_MS: u64 = 1500;
+
+/// starved's words, when an encoder fed `given` pictures by `ms` into its rung gave none out.
+pub fn starved(given: u32, ms: u64) -> Option<String> {
+    (given >= STARVED_PICTURES && ms >= STARVED_MS)
+        .then(|| format!("no first picture out of {given} pictures in {ms} ms"))
+}
 
 /// What to do about an encoder with no first picture yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1227,6 +1251,30 @@ mod tests {
         assert_eq!(f.quiet(64_000, false), Verdict::Fine);
         assert_eq!(f.quiet(66_000, true), Verdict::Fine);
         assert_eq!(f.quiet(67_001, true), Verdict::Nudge);
+    }
+
+    /// LUCH-7V: h264_vaapi took the portal's pictures for 9 s and gave none, every show on one computer, before
+    /// x264enc took over. Fed STARVED_PICTURES and silent STARVED_MS into the rung, the next rung comes at once; not
+    /// sooner (a first picture takes a moment), not for a few pictures (a still screen sends few), and an encoder that
+    /// gave its first picture counts no more.
+    #[test]
+    fn an_encoder_fed_and_silent_takes_the_next_rung_without_every_nudge() {
+        assert_eq!(starved(STARVED_PICTURES - 1, 9000), None);
+        assert_eq!(starved(500, STARVED_MS - 1), None);
+        assert!(starved(STARVED_PICTURES, STARVED_MS)
+            .is_some_and(|w| w.contains(&format!("{STARVED_PICTURES} pictures"))));
+        assert!(STARVED_MS < FIRST_FRAME_MS + NUDGES as u64 * NUDGE_EVERY_MS);
+
+        let (s, _rx) = Start::failing_after(None);
+        for _ in 0..STARVED_PICTURES {
+            s.fed();
+        }
+        assert_eq!(s.unpictured(), STARVED_PICTURES);
+        s.keyframe();
+        for _ in 0..100 {
+            s.fed();
+        }
+        assert_eq!(s.unpictured(), STARVED_PICTURES);
     }
 
     #[test]
