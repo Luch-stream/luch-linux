@@ -876,7 +876,7 @@ impl Screen {
         let (media_first, mut first) = match r.code() {
             200 => (
                 false,
-                Some(plist::decode(&r.body).map_err(|e| Fail::Other(format!("SETUP: {e}")))?),
+                Some(super::session::session_answer(&r.body, "SETUP")),
             ),
             code if wants_other_order(code) => (true, None),
             code => return Err(refused(code, "the mirroring SETUP", t)),
@@ -1003,8 +1003,9 @@ impl Screen {
         if r.code() != 200 {
             return Err(refused(r.code(), "the sound's SETUP", t));
         }
-        let answer =
-            plist::decode(&r.body).map_err(|e| Fail::Other(format!("the sound's SETUP: {e}")))?;
+        // A 200 with no property list (LUCH-72) is taken as the session's SETUP is (LUCH-48): it says nothing, and
+        // without a port for the sound the picture goes without it.
+        let answer = super::session::session_answer(&r.body, "the sound's SETUP");
         if media_first {
             said = SessionAnswer::of(&answer);
             record_pending = !said.skip_record;
@@ -1047,6 +1048,13 @@ impl Screen {
                     },
                     sound,
                 })
+            }
+            (Some(_), None, true) => {
+                eprintln!(
+                    "[luchd] {}: the sound's SETUP gave no port: the picture goes without sound",
+                    t.name
+                );
+                None
             }
             (None, _, true) => {
                 eprintln!(
