@@ -26,11 +26,13 @@ next to the video's name.
      `dist/firefox`, as Firefox needs its own manifest; a release's `-firefox-unsigned-` zip is the same), release
      Firefox takes it only for the session: `about:debugging` → *This Firefox* → *Load Temporary Add-on…* →
      `dist/firefox/manifest.json`.
-   - **A browser installed as a Flatpak** (Chrome from Flathub, say): `luchctl browser install` puts a small script
-     into its data that starts `luchctl` outside the sandbox with `flatpak-spawn --host`. That works only once the
-     browser may do so, which you allow yourself:
-     `flatpak override --user --talk-name=org.freedesktop.Flatpak com.google.Chrome`. This lets the browser run
-     programs outside its sandbox in general, so decide whether you want it; Firefox from the system needs nothing.
+   - **A browser installed as a Flatpak** (Chrome, Chromium, Brave, Edge, Firefox or Zen from Flathub): `luchctl
+     browser install` (luchd runs it on each start) puts a copy of `luchctl` and a small script that starts it into
+     the browser's data, and lets the browser talk to luchd, and to nothing more, with
+     `flatpak override --user --talk-name=dev.luch.Luch1 <app>`. Restart the browser once after that. A copy that
+     cannot run in the browser's runtime (built on a newer system) gives way to `luchctl` outside the sandbox through
+     `flatpak-spawn --host`, which works only once you allow the browser to run programs outside its sandbox in
+     general: `flatpak override --user --talk-name=org.freedesktop.Flatpak com.google.Chrome`.
      A Flatpak browser also sees only some folders: load the extension from a copy in *Downloads*.
 
 When the app is missing, too old for this copy of the extension or not running, the toolbar popup says so in plain

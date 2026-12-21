@@ -33,7 +33,14 @@
 //! extension makes: {"t":"fetch"}, "more" and "cancel" out, {"t":"head"}, "body", "end" and "fail" in
 //! (browser-extension/README.md, "The host's messages").
 
+mod browsers;
+
+pub use browsers::browser_names;
+use browsers::{Engine, BROWSERS};
+
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
@@ -503,22 +510,23 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     Ok(())
 }
 
-/// The browsers' host manifest, for `luchctl native-host install`.
-pub fn manifest(path: &str, firefox: bool) -> Value {
+/// The native messaging manifest written by `luchctl browser install`.
+fn manifest(path: &str, engine: Engine) -> Value {
     let mut m = json!({
         "name": "dev.luch.host",
         "description": "Luch: cast a video from a web page to a TV",
         "path": path,
         "type": "stdio",
     });
-    if firefox {
-        m["allowed_extensions"] = json!(["luch@toxblh.github.io"]);
-    } else {
-        let origins: Vec<String> = CHROME_IDS
-            .iter()
-            .map(|id| format!("chrome-extension://{id}/"))
-            .collect();
-        m["allowed_origins"] = json!(origins);
+    match engine {
+        Engine::Gecko => m["allowed_extensions"] = json!(["luch@toxblh.github.io"]),
+        Engine::Chromium => {
+            let origins: Vec<String> = CHROME_IDS
+                .iter()
+                .map(|id| format!("chrome-extension://{id}/"))
+                .collect();
+            m["allowed_origins"] = json!(origins);
+        }
     }
     m
 }
@@ -532,104 +540,96 @@ pub const CHROME_IDS: &[&str] = &[
     "ekjbcgaelnobmdedabnbedpflgphhdfk",
 ];
 
-/// Where each browser looks for host manifests of the current user.
-pub fn manifest_dirs(home: &str) -> Vec<(String, bool)> {
-    [
-        (".config/google-chrome/NativeMessagingHosts", false),
-        (".config/chromium/NativeMessagingHosts", false),
-        (
-            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            false,
-        ),
-        (".config/microsoft-edge/NativeMessagingHosts", false),
-        (".config/yandex-browser/NativeMessagingHosts", false),
-        (".mozilla/native-messaging-hosts", true),
-        (
-            ".var/app/org.mozilla.firefox/.mozilla/native-messaging-hosts",
-            true,
-        ),
-        (
-            ".var/app/org.chromium.Chromium/config/chromium/NativeMessagingHosts",
-            false,
-        ),
-    ]
-    .iter()
-    .map(|(d, f)| (format!("{home}/{d}"), *f))
-    .collect()
-}
-
-/// Browsers installed as a Flatpak: (app id, where it looks for host manifests inside its data, Firefox).
-pub const FLATPAKS: [(&str, &str, bool); 5] = [
-    (
-        "com.google.Chrome",
-        "config/google-chrome/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "org.chromium.Chromium",
-        "config/chromium/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "com.brave.Browser",
-        "config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "com.microsoft.Edge",
-        "config/microsoft-edge/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "org.mozilla.firefox",
-        ".mozilla/native-messaging-hosts",
-        true,
-    ),
-];
-
-/// The script a sandboxed browser starts: it runs luchctl outside the sandbox, which needs the browser to be allowed
-/// to talk to org.freedesktop.Flatpak (`flatpak override --user --talk-name=org.freedesktop.Flatpak <app>`).
+/// The script a Flatpak browser starts (`<data>/luch-host.sh`, its data being the one place outside the sandbox it
+/// sees). It runs the copy of luchctl next to it inside the sandbox, which reaches luchd once the browser may talk to
+/// luchd's bus name: `luchctl browser install` allows that (`flatpak override --user --talk-name=dev.luch.Luch1`), and
+/// nothing else. A copy that does not run there (built on a system newer than the browser's runtime, or not copied)
+/// gives way to `exe` run outside the sandbox, which needs the browser to be allowed to talk to org.freedesktop.Flatpak
+/// (`flatpak override --user --talk-name=org.freedesktop.Flatpak <app>`, the person's own choice).
 pub fn flatpak_wrapper(exe: &str) -> String {
-    format!("#!/bin/sh\n# Luch: the browser extension's host, run outside the Flatpak sandbox.\nexec flatpak-spawn --host '{}' \"$@\"\n", exe.replace('\'', ""))
+    format!(
+        "#!/bin/sh\n# Luch: the browser extension's host. Its own copy of luchctl, inside the Flatpak sandbox; else the one outside.\n\
+         d=\"${{0%/*}}/{FLATPAK_COPY_DIR}\"\n\
+         \"$d/luchctl\" --version >/dev/null 2>&1 && exec \"$d/luchctl\" \"$@\"\n\
+         exec flatpak-spawn --host '{}' \"$@\"\n",
+        exe.replace('\'', "")
+    )
 }
 
-/// Writes the host manifest for every browser whose profile directory exists; returns where. For a Flatpak browser
-/// also a wrapper script inside its data, and the line that lets it run it (`needs`).
+/// Where in a Flatpak browser's data the copy of luchctl goes.
+const FLATPAK_COPY_DIR: &str = "luch";
+
+/// The copy of luchctl the Flatpak browser runs, replaced whole (a host running from the old one keeps it).
+fn copy_host(exe: &str, data: &Path) -> io::Result<()> {
+    let dir = data.join(FLATPAK_COPY_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let new = dir.join("luchctl.new");
+    std::fs::copy(exe, &new)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&new, dir.join("luchctl"))
+}
+
+fn write_manifest(dir: &Path, exe: &str, engine: Engine) -> io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join("dev.luch.host.json");
+    std::fs::write(&file, serde_json::to_string_pretty(&manifest(exe, engine))?)?;
+    Ok(file.display().to_string())
+}
+
+/// The Flatpak browsers here (their app ids): each needs `flatpak override --user --talk-name=dev.luch.Luch1 <app>`
+/// for its copy of luchctl to reach luchd.
+pub fn flatpak_browsers(home: &str) -> Vec<&'static str> {
+    let home = Path::new(home);
+    BROWSERS
+        .iter()
+        .filter_map(|b| b.flatpak.map(|(app, _)| app))
+        .filter(|app| home.join(".var/app").join(app).is_dir())
+        .collect()
+}
+
+/// Writes the host manifest into each browser's directory found here, each directory once; a Flatpak browser's point
+/// at its wrapper script (flatpak_wrapper), next to a copy of `exe`. Returns the manifests written.
 pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
+    let home = Path::new(home);
     let mut done = Vec::new();
-    for (app, dir, firefox) in FLATPAKS {
-        let data = format!("{home}/.var/app/{app}");
-        if !std::path::Path::new(&data).exists() {
+    let mut registered = HashSet::new();
+    for browser in BROWSERS {
+        if browser.profiles.iter().any(|p| home.join(p).is_dir())
+            && registered.insert(browser.native_hosts)
+        {
+            done.push(write_manifest(
+                &home.join(browser.native_hosts),
+                exe,
+                browser.engine,
+            )?);
+        }
+
+        let Some((app, dirs)) = browser.flatpak else {
+            continue;
+        };
+        let data = home.join(".var/app").join(app);
+        if !data.is_dir() {
             continue;
         }
-        let wrapper = format!("{data}/luch-host.sh");
+        if let Err(e) = copy_host(exe, &data) {
+            // The wrapper falls back to the luchctl outside.
+            eprintln!("luchctl: cannot copy {exe} into {}: {e}", data.display());
+        }
+        let wrapper = data.join("luch-host.sh");
         std::fs::write(&wrapper, flatpak_wrapper(exe))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
         }
-        let dir = format!("{data}/{dir}");
-        std::fs::create_dir_all(&dir)?;
-        let file = format!("{dir}/dev.luch.host.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&manifest(&wrapper, firefox)).unwrap(),
-        )?;
-        done.push(format!("{file} (Flatpak; also run: flatpak override --user --talk-name=org.freedesktop.Flatpak {app})"));
-    }
-    for (dir, firefox) in manifest_dirs(home) {
-        let parent = std::path::Path::new(&dir).parent().map(|p| p.to_path_buf());
-        if !parent.is_some_and(|p| p.exists()) {
-            continue;
+        for dir in dirs {
+            let file = write_manifest(&data.join(dir), &wrapper.to_string_lossy(), browser.engine)?;
+            done.push(format!("{file} (Flatpak {app})"));
         }
-        std::fs::create_dir_all(&dir)?;
-        let file = format!("{dir}/dev.luch.host.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&manifest(exe, firefox)).unwrap(),
-        )?;
-        done.push(file);
     }
     Ok(done)
 }
@@ -805,15 +805,79 @@ mod tests {
         assert!(read_frame(&mut io::Cursor::new(bad)).is_err());
     }
 
+    /// An empty home for a test of its own: what an earlier run left (a panic skips the cleanup) is gone first.
+    fn fresh_home(name: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("luch-nm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(
+            &std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn zen_and_firefox_share_one_manifest() {
+        let root = fresh_home("zen");
+        for (i, profile) in [".zen", ".config/zen"].iter().enumerate() {
+            let home = root.join(i.to_string());
+            let h = home.to_string_lossy();
+            std::fs::create_dir_all(&home).unwrap();
+            assert!(install("/usr/bin/luchctl", &h).unwrap().is_empty());
+            assert!(!home.join(".mozilla").exists());
+
+            std::fs::create_dir_all(home.join(profile)).unwrap();
+            let file = home.join(".mozilla/native-messaging-hosts/dev.luch.host.json");
+            // First with Zen alone, then with both Zen and the Mozilla directory.
+            for _ in 0..2 {
+                let done = install("/usr/bin/luchctl", &h).unwrap();
+                assert_eq!(done, [file.to_string_lossy()]);
+                let host: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(host["allowed_extensions"], json!(["luch@toxblh.github.io"]));
+                assert_eq!(host["path"], "/usr/bin/luchctl");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn flatpak_manifests_keep_the_wrapper() {
+        let home = fresh_home("flatpak");
+        let firefox = home.join(".var/app/org.mozilla.firefox");
+        let chromium = home.join(".var/app/org.chromium.Chromium");
+        std::fs::create_dir_all(&firefox).unwrap();
+        std::fs::create_dir_all(&chromium).unwrap();
+        let done = install("/usr/bin/luchctl", &home.to_string_lossy()).unwrap();
+        assert_eq!(done.len(), 2, "{done:?}");
+        for (data, dir) in [
+            (firefox, ".mozilla/native-messaging-hosts"),
+            (chromium, "config/chromium/NativeMessagingHosts"),
+        ] {
+            let file = data.join(dir).join("dev.luch.host.json");
+            let host: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(
+                host["path"],
+                data.join("luch-host.sh").to_string_lossy().as_ref()
+            );
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn manifests_and_where_they_go() {
-        let home = std::env::temp_dir().join(format!("luch-nm-{}", std::process::id()));
+        let home = fresh_home("all");
         std::fs::create_dir_all(home.join(".mozilla")).unwrap();
         std::fs::create_dir_all(home.join(".config/chromium")).unwrap();
+        let origin = home.join(".config/BraveSoftware/Brave-Origin");
+        std::fs::create_dir_all(&origin).unwrap();
         let h = home.to_string_lossy();
         std::fs::create_dir_all(home.join(".var/app/com.google.Chrome")).unwrap();
         let done = install("/usr/bin/luchctl-host", &h).unwrap();
-        assert_eq!(done.len(), 3, "{done:?}");
+        assert_eq!(done.len(), 4, "{done:?}");
         let wrapper = home.join(".var/app/com.google.Chrome/luch-host.sh");
         let script = std::fs::read_to_string(&wrapper).unwrap();
         assert!(
@@ -844,11 +908,134 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let brave: Value = serde_json::from_slice(
+            &std::fs::read(origin.join("NativeMessagingHosts/dev.luch.host.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(brave, cr);
         let origins: Vec<String> = CHROME_IDS
             .iter()
             .map(|id| format!("chrome-extension://{id}/"))
             .collect();
         assert_eq!(cr["allowed_origins"], json!(origins));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Every Flatpak browser gets its manifests inside its own data (Zen's in both directories it may read), pointing
+    /// at the wrapper, with a copy of luchctl beside it and the browser listed for its talk to luchd.
+    #[test]
+    fn every_flatpak_browser_gets_its_manifests() {
+        let home = fresh_home("every-flatpak");
+        let exe = home.join("luchctl-built");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        let apps: Vec<_> = BROWSERS
+            .iter()
+            .filter_map(|b| b.flatpak.map(|f| (b, f)))
+            .collect();
+        for (_, (app, _)) in &apps {
+            std::fs::create_dir_all(home.join(".var/app").join(app)).unwrap();
+        }
+        let h = home.to_string_lossy();
+        assert_eq!(
+            flatpak_browsers(&h),
+            apps.iter().map(|(_, (app, _))| *app).collect::<Vec<_>>()
+        );
+        assert!(flatpak_browsers(&h).contains(&"app.zen_browser.zen"));
+        let done = install(&exe.to_string_lossy(), &h).unwrap();
+        let mut want = 0;
+        for (b, (app, dirs)) in &apps {
+            let data = home.join(".var/app").join(app);
+            let wrapper = data.join("luch-host.sh");
+            assert_eq!(
+                std::fs::read(data.join("luch/luchctl")).unwrap(),
+                b"#!/bin/sh\n"
+            );
+            for dir in *dirs {
+                want += 1;
+                let host = read_json(&data.join(dir).join("dev.luch.host.json"));
+                assert_eq!(
+                    host["path"],
+                    wrapper.to_string_lossy().as_ref(),
+                    "{app} {dir}"
+                );
+                match b.engine {
+                    Engine::Gecko => {
+                        assert_eq!(host["allowed_extensions"], json!(["luch@toxblh.github.io"]))
+                    }
+                    Engine::Chromium => assert_eq!(
+                        host["allowed_origins"].as_array().unwrap().len(),
+                        CHROME_IDS.len()
+                    ),
+                }
+            }
+        }
+        assert_eq!(done.len(), want, "{done:?}");
+        for dir in [
+            ".mozilla/native-messaging-hosts",
+            ".zen/native-messaging-hosts",
+        ] {
+            assert!(home
+                .join(".var/app/app.zen_browser.zen")
+                .join(dir)
+                .join("dev.luch.host.json")
+                .is_file());
+        }
+        // Nothing of the system's browsers, which are not here.
+        assert!(!home.join(".mozilla").exists() && !home.join(".config").exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The wrapper runs its copy inside the sandbox with the browser's arguments; a copy that cannot run gives way to
+    /// the luchctl outside, through flatpak-spawn.
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_runs_its_copy_else_the_one_outside() {
+        let home = fresh_home("wrapper");
+        let data = home.join(".var/app/org.chromium.Chromium");
+        std::fs::create_dir_all(&data).unwrap();
+        let exe = home.join("luchctl");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho copy \"$@\"\n",
+        )
+        .unwrap();
+        install(&exe.to_string_lossy(), &home.to_string_lossy()).unwrap();
+        let wrapper = data.join("luch-host.sh");
+        let run = || {
+            let o = std::process::Command::new(&wrapper)
+                .arg("chrome-extension://x/")
+                .env("PATH", home.join("bin"))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(run(), "copy chrome-extension://x/");
+        // A copy that fails (a newer glibc than the runtime's, say): flatpak-spawn --host with the luchctl outside.
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let spawn = home.join("bin/flatpak-spawn");
+        std::fs::write(&spawn, "#!/bin/sh\necho spawn \"$@\"\n").unwrap();
+        std::fs::write(data.join("luch/luchctl"), "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spawn, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run(),
+            format!("spawn --host {} chrome-extension://x/", exe.display())
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Brave Origin keeps its profile apart from Brave's: its own manifest, the Chromium one, and no other.
+    #[test]
+    fn brave_origin_gets_its_own_manifest() {
+        let home = fresh_home("brave-origin");
+        let origin = home.join(".config/BraveSoftware/Brave-Origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let done = install("/usr/bin/luchctl", &home.to_string_lossy()).unwrap();
+        let file = origin.join("NativeMessagingHosts/dev.luch.host.json");
+        assert_eq!(done, [file.to_string_lossy()]);
+        let host = read_json(&file);
+        assert_eq!(host, manifest("/usr/bin/luchctl", Engine::Chromium));
+        assert!(!home.join(".config/BraveSoftware/Brave-Browser").exists());
         let _ = std::fs::remove_dir_all(home);
     }
 }
