@@ -609,7 +609,7 @@ async fn connection(
                 &mut sock,
                 "200 OK",
                 "text/javascript; charset=utf-8",
-                SCRIPT.as_bytes(),
+                crate::pages::with_words(SCRIPT).as_bytes(),
             )
             .await
         }
@@ -878,10 +878,12 @@ mod tests {
         let host = format!("127.0.0.1:{port}");
         let path = url.trim_start_matches(&format!("http://{host}"));
         assert_eq!(get(port, path, &host, "").await.0, 200);
+        let script =
+            String::from_utf8(get(port, &format!("{path}present.js"), &host, "").await.1).unwrap();
+        assert!(script.contains("export"));
         assert!(
-            String::from_utf8(get(port, &format!("{path}present.js"), &host, "").await.1)
-                .unwrap()
-                .contains("export")
+            script.contains(crate::pages::words()) && !script.contains(crate::pages::MARK),
+            "the script is served with its words"
         );
         assert_eq!(
             get(port, path, "evil.example:80", "").await.0,

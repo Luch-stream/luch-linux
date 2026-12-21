@@ -41,6 +41,7 @@ mod mpris;
 mod nav;
 mod notes;
 mod p2p;
+mod pages;
 mod pair;
 mod present;
 mod problem;
@@ -9930,8 +9931,12 @@ fn redirect_host(local: SocketAddr, head: &str) -> String {
     format!("{}:{}", p::addr::url_host(local.ip()), local.port())
 }
 
-/// The whole receiver in one file, served at `/`.
-const PAGE: &str = include_str!("web.html");
+/// The whole receiver in one file, served at `/`, its words put in (pages.rs).
+fn page() -> &'static str {
+    static PAGE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| pages::with_words(include_str!("web.html")));
+    &PAGE
+}
 
 /// Source IPv4 of the default route; a UDP connect() only picks it, no packet leaves.
 fn lan_ip() -> Option<std::net::IpAddr> {
@@ -10043,7 +10048,7 @@ async fn web_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     // Any GET (not just /) serves the page: TV browsers append or mangle paths.
     let (code, body, ctype) = if first.starts_with("GET ") {
-        ("200 OK", PAGE, "text/html; charset=utf-8")
+        ("200 OK", page(), "text/html; charset=utf-8")
     } else {
         ("404 Not Found", "not found", "text/plain")
     };
