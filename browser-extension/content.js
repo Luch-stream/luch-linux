@@ -5,19 +5,19 @@
   "use strict";
   const B = typeof browser !== "undefined" ? browser : chrome;
   const T = {
-    ru: { cast: "На ТВ", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
+    ru: { cast: "На ТВ", waiting: "Ждём ТВ…", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
         off: "Выкл.", choose: "Куда показать?", relay: "Не вышло и через браузер — идёт через сеть этого компьютера",
         browser: "ТВ не смог открыть ссылку сам — идёт через браузер",
         loading: "Загрузка…", paused: "Пауза", ended: "Закончилось", quality: "Качество", best: "лучшее для ТВ",
         failed: "ТВ не смог это воспроизвести", app: "Открыто в приложении YouTube на",
         noReceivers: "Не найдено ни одного приёмника Луча", noVideo: "На странице нет видео" },
-    uk: { cast: "На ТБ", on: "Відтворюється на", stop: "Зупинити", speed: "Швидкість", sound: "Звук", subs: "Субтитри",
+    uk: { cast: "На ТБ", waiting: "Чекаємо на ТБ…", on: "Відтворюється на", stop: "Зупинити", speed: "Швидкість", sound: "Звук", subs: "Субтитри",
         off: "Вимк.", choose: "Куди показати?", relay: "Не вийшло й через браузер — іде через мережу цього комп’ютера",
         browser: "ТБ не зміг відкрити посилання сам — іде через браузер",
         loading: "Завантаження…", paused: "Пауза", ended: "Закінчилося", quality: "Якість", best: "найкраща для ТБ",
         failed: "ТБ не зміг це відтворити", app: "Відкрито в застосунку YouTube на",
         noReceivers: "Не знайдено жодного приймача Luch", noVideo: "На сторінці немає відео" },
-    en: { cast: "To TV", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
+    en: { cast: "To TV", waiting: "Waiting for TV…", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
         off: "Off", choose: "Show it where?", relay: "Not through the browser either: it goes through this computer's own network",
         browser: "The TV could not open the link itself: it goes through the browser",
         loading: "Loading…", paused: "Paused", ended: "Ended", quality: "Quality", best: "best for the TV",
@@ -224,13 +224,42 @@
     if (hovered) castVideo(hovered);
   });
 
+  let pendingCast = null;
+  function showPending(pending) {
+    pendingCast = pending;
+    btn.disabled = !!pending;
+    btn.querySelector("span").textContent = pending ? (pending.watchUrl ? T.waiting : T.loading) : T.cast;
+    place();
+  }
+
   async function castVideo(v, receiver, fresh) {
-    const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh,
+    const watchUrl = LuchCore.youtubeLink(location.href);
+    if (watchUrl && pendingCast?.watchUrl === watchUrl) return;
+    const request = Object.assign({ op: "cast", receiver, fresh: !!fresh,
       // Whether the browser is dark, for the toolbar's mark (a service worker cannot ask).
-      dark: typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches }, describe(v)));
+      dark: typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches }, describe(v));
+    const pending = { watchUrl };
+    showPending(pending);
+    let r;
+    try {
+      r = await send(request);
+      if (watchUrl && pendingCast !== pending) return;
+    } finally {
+      if (pendingCast === pending) showPending(null);
+    }
     if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
+    if (r.youtube) {
+      if (r.url && r.url !== LuchCore.youtubeLink(location.href)) return r;
+      if (cast) releasePage(false);
+      if (!r.ended) {
+        start(v, r.receiver, r.name, r.seq, true, r.state);
+        qualities([]);
+      }
+      return r;
+    }
+    if (cast?.youtube) releasePage(false);
     if (cast && cast.video !== v) unhold(cast.video);
     if (LuchCore.castAnswered(cast, v, Date.now(), r.seq) === "start") start(v, r.receiver, r.name, r.seq);
     else watchCast(cast);
@@ -259,14 +288,21 @@
   document.addEventListener("click", () => (menu.style.display = "none"));
 
   // ---- while it plays on the TV ------------------------------------------------------------------------------
-  function start(v, receiver, name, seq) {
-    cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0, seq };
+  function start(v, receiver, name, seq, youtube = false, state = null) {
+    cast = { receiver, name, video: v, state, at: Date.now(), timer: 0, seq, youtube,
+      watchUrl: youtube && LuchCore.youtubeLink(location.href) };
+    dragging = false;
+    $(".seek").value = "0";
+    $(".seek").disabled = true;
+    $(".time").textContent = "";
     holdPage(v);
     btn.style.display = "none";
     $(".title").textContent = `${T.on} ${name}`;
     panel.style.display = "flex";
     follow();
+    for (const control of [".rate", ".audio", ".sub"]) $(control).hidden = youtube;
     watchCast(cast);
+    draw();
   }
 
   /** A cast to the TV begins (a first one, or the next episode in the same video): it is followed from nothing. */
@@ -274,12 +310,16 @@
     watchScreen(c);
     $(".note").textContent = T.loading;
     // A host may say the TV waits (screen_not_shown) before the cast's answer reaches this page: asked once here.
+    if (c.state) return;
     const at = c.at;
     send({ op: "state", receiver: c.receiver }).then((r) => {
       const s = r && r.ok && r.state;
-      if (cast !== c || c.at !== at || c.state || !s || s.reason !== "screen_not_shown") return;
+      if (cast !== c || c.at !== at || c.state || !s || !s.state) return;
+      if (!c.youtube && s.reason !== "screen_not_shown") return;
+      if (s.state === "stopped") return releasePage();
       c.state = s;
-      toast(LuchCore.screenNote(s, 0, navigator.language), 15000);
+      const note = LuchCore.screenNote(s, 0, navigator.language);
+      if (note) toast(note, 15000);
       draw();
     });
   }
@@ -328,32 +368,87 @@
   }
 
   function holdPage(v) {
-    v.pause();
-    // loadstart: a new source, even one this browser cannot play itself (HLS in a <video> outside Safari).
-    v.addEventListener("loadstart", onPageSource, true);
-    v.addEventListener("loadedmetadata", onPageSource, true);
     if (!mutedBefore.has(v)) mutedBefore.set(v, v.muted);
     v.muted = true;
+    v.pause();
     v.addEventListener("play", onPagePlay, true);
+    if (cast.youtube) {
+      v.addEventListener("seeked", onYouTubeSeek, true);
+      addEventListener("click", onYouTubeClick, true);
+      addEventListener("keydown", onYouTubeKey, true);
+    } else {
+      // A new source, even one this browser cannot play itself (HLS in a <video> outside Safari).
+      v.addEventListener("loadstart", onPageSource, true);
+      v.addEventListener("loadedmetadata", onPageSource, true);
+    }
+  }
+
+  // The actual video is always paused. Intercept YouTube's native play button (and player shortcuts) before
+  // it operates on that video: the TV's state, not the local video's paused flag, decides what to do.
+  function onYouTubeClick(e) {
+    const v = cast?.youtube && cast.video;
+    const player = v && v.closest(".html5-video-player");
+    if (!player || e.target.closest?.(".html5-video-player") !== player) return;
+    if (e.target === v || e.target.closest(".ytp-play-button, .ytp-large-play-button")) {
+      youtubeControl(e, { do: "toggle" });
+    }
+  }
+  function onYouTubeKey(e) {
+    if (!cast?.youtube || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.target === host ||
+      e.target.closest?.("input, textarea, select, button, [contenteditable], [role=slider]")) return;
+    const player = cast.video.closest(".html5-video-player");
+    if (!player || (e.target !== document.body && e.target.closest?.(".html5-video-player") !== player)) return;
+    const action = { " ": { do: "toggle" }, k: { do: "toggle" }, j: { do: "skip", by: -10 },
+      l: { do: "skip", by: 10 }, ArrowLeft: { do: "skip", by: -5 }, ArrowRight: { do: "skip", by: 5 } }[e.key];
+    if (action) youtubeControl(e, action);
+  }
+  function youtubeControl(e, action) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat || action.do !== "toggle") cmd(action);
+  }
+  // YouTube can reuse the same <video> before the background sees the navigation.
+  function leftVideo() {
+    if (!pendingCast?.watchUrl && !cast?.watchUrl) return false;
+    const current = LuchCore.youtubeLink(location.href);
+    if (pendingCast?.watchUrl && pendingCast.watchUrl !== current) showPending(null);
+    if (!cast?.watchUrl || cast.watchUrl === current) return false;
+    releasePage(false);
+    return true;
+  }
+  document.addEventListener("yt-navigate-finish", leftVideo);
+  function onYouTubeSeek(e) {
+    if (leftVideo()) return;
+    if (cast?.youtube && e.target === cast.video && Number.isFinite(e.target.currentTime)) {
+      cmd({ do: "seek", pos: e.target.currentTime });
+    }
   }
   function onPagePlay(e) {
-    if (!cast || e.target !== cast.video) return;
+    if (!cast || e.target !== cast.video || leftVideo()) return;
     cast.video.pause();
-    cmd({ do: "play" });
+    // YouTube can start the local element itself (an ad, autoplay or a seek). Its explicit controls are handled above.
+    if (!cast.youtube) cmd({ do: "play" });
   }
   function unhold(v) {
     v.removeEventListener("play", onPagePlay, true);
     v.removeEventListener("loadstart", onPageSource, true);
     v.removeEventListener("loadedmetadata", onPageSource, true);
+    if (cast?.youtube) {
+      v.removeEventListener("seeked", onYouTubeSeek, true);
+      removeEventListener("click", onYouTubeClick, true);
+      removeEventListener("keydown", onYouTubeKey, true);
+    }
   }
-  function releasePage() {
+  function releasePage(resumePosition = true) {
     if (!cast) return;
     const v = cast.video;
     unhold(v);
     giveSoundBack(v);
     // Take up where the TV left off.
     const pos = LuchCore_position();
-    if (pos > 0 && Number.isFinite(pos)) v.currentTime = pos;
+    if (resumePosition && pos > 0 && Number.isFinite(pos)) v.currentTime = pos;
+    clearTimeout(cast.timer);
+    switching = null;
     cast = null;
     panel.style.display = "none";
   }
@@ -414,7 +509,13 @@
   }
 
   function cmd(c) {
-    if (cast) send({ op: "cmd", receiver: cast.receiver, cmd: c });
+    if (!cast) return;
+    if (cast.youtube && c.do === "toggle") c = { do: cast.state?.state === "playing" ? "pause" : "play" };
+    if (cast.youtube && c.do === "skip") {
+      if (!Number.isFinite(cast.state?.pos)) return;
+      c = { do: "seek", pos: Math.max(0, Math.min(LuchCore_position() + c.by, cast.state.dur || Infinity)) };
+    }
+    send({ op: "cmd", receiver: cast.receiver, cmd: c });
   }
   $(".play").onclick = () => cmd({ do: cast && cast.state && cast.state.state === "playing" ? "pause" : "play" });
   $(".back").onclick = () => cmd({ do: "skip", by: -10 });
@@ -445,10 +546,22 @@
   B.storage.local.get("panelSmall").then(({ panelSmall }) => {
     if (panelSmall && !panel.classList.contains("small")) fold();
   }).catch(() => {});
-  $(".stop").onclick = () => {
+  $(".stop").onclick = async () => {
     if (!cast) return;
-    send({ op: "stop", receiver: cast.receiver });
-    releasePage();
+    const c = cast;
+    const reply = send({ op: "stop", receiver: c.receiver });
+    if (!c.youtube) return releasePage();
+    const stop = $(".stop");
+    stop.disabled = true;
+    stop.textContent = T.loading;
+    try {
+      const r = await reply;
+      if (!r.ok) toast(r.error);
+      else if (cast === c) releasePage();
+    } finally {
+      stop.disabled = false;
+      stop.textContent = T.stop;
+    }
   };
 
   // Space, k, j, l and the arrows over the panel work as on a player.
@@ -540,15 +653,16 @@
       return;
     }
     if (m.luch === "state" && cast && m.receiver === cast.receiver) {
+      if (cast.youtube && (leftVideo() || (m.seq !== undefined && m.seq !== cast.seq))) return;
       // The TV waits for someone to open Luch on it, or nobody did: said once, and in the panel while it waits.
       const said = LuchCore.screenNote(m.state, 0, navigator.language);
       if (said && (!cast.state || cast.state.reason !== m.state.reason || cast.state.state !== m.state.state)) toast(said, 15000);
-      if (m.state.state === "stopped") return releasePage();
+      if (m.state.state === "stopped") return releasePage(!["page_left", "replaced"].includes(m.state.reason));
       if (m.state.state === "error" && (!cast.state || cast.state.state !== "error")) {
         toast(`${T.failed}${m.state.detail ? ` (${m.state.detail})` : ""}`);
       }
       cast.state = m.state;
-      cast.seq = m.seq;
+      if (!cast.youtube) cast.seq = m.seq;
       cast.at = m.at || Date.now();
       draw();
     } else if (m.luch === "note") {
@@ -579,13 +693,14 @@
   }
 
   // A page reloaded while casting picks the panel up again.
-  send({ op: "active" }).then((r) => {
+  send({ op: "active", pageUrl: LuchCore.youtubeLink(location.href) ? location.href : undefined }).then((r) => {
+    if (cast || (r.youtube && r.url && r.url !== LuchCore.youtubeLink(location.href))) return;
     if (r.ok && r.takeover) return takeOver(r.receiver, r.wait);
     if (r.ok && r.receiver) {
       const v = best();
       if (v) {
-        start(v, r.receiver, "TV", r.seq);
-        cast.state = r.state;
+        start(v, r.receiver, "TV", r.seq, r.youtube, r.state);
+        if (r.youtube) qualities([]);
       }
     }
   });

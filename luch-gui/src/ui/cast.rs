@@ -169,7 +169,12 @@ impl Draw<'_> {
             return self.stop_file(ui, r, "cancel");
         }
         if let Some(duration) = playback.duration {
-            self.position(ui, r, playback.position, duration);
+            let position = playback.position_at(std::time::Instant::now());
+            if playback.state == State::Playing && position < duration {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            self.position(ui, r, position, duration);
         }
         let (middle, middle_name) = match playback.state {
             State::Playing | State::Loading => (icon::PAUSE, self.texts.t("pause")),

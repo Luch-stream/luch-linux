@@ -60,8 +60,10 @@ pages as stills, videos and sounds decoded and encoded again), last of the ways 
 (no radio change) and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink (not after a PIN asked for or
 a Deny); `MirrorFailed` then names both ways' reasons. A way named by its own id is used alone.
 
-Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
-or open its YouTube app from here, and `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it without
+Such a TV plays media and photos, with subtitles where it reads them. For a YouTube link on a Cast, AirPlay
+or DLNA row, `Cast` tries [DIAL and Lounge](other-tvs.md#youtube-links) and returns `media` after playback
+is confirmed. The Luch receiver's own `open_app` still returns `app`, without media controls.
+On a TV without Luch, `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it without
 connecting). `Mirror` goes over the TV's best way that mirrors (`mirror` in `Devices`: Cast Streaming, then
 Miracast, then AirPlay, and last of all DLNA, as a live MPEG-TS the TV plays several seconds late,
 [other-tvs.md](other-tvs.md#dlnas-screen-the-last-resort); the `audio` source goes over Cast, AirPlay or DLNA's live

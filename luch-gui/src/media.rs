@@ -1,5 +1,7 @@
 //! What a receiver plays for us, from `MediaState` and `MediaStateChanged` (`media_state`, PROTOCOL.md 4b).
 
+use std::time::Instant;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum State {
     #[default]
@@ -19,6 +21,8 @@ pub struct Playback {
     pub position: f64,
     /// `None` for a live stream, or while not known.
     pub duration: Option<f64>,
+    pub(crate) rate: f64,
+    pub(crate) reported: Option<Instant>,
 }
 
 impl Playback {
@@ -38,7 +42,19 @@ impl Playback {
             state,
             position: v["pos"].as_f64().unwrap_or(0.0).max(0.0),
             duration: v["dur"].as_f64().filter(|d| *d > 0.0),
+            rate: v["rate"].as_f64().unwrap_or(1.0),
+            reported: None,
         })
+    }
+
+    /// The receiver sends progress only every few seconds. Keep its last
+    /// position intact and advance just the clock and slider between reports.
+    pub(crate) fn position_at(&self, now: Instant) -> f64 {
+        let elapsed = match (self.state, self.reported) {
+            (State::Playing, Some(at)) => now.duration_since(at).as_secs_f64(),
+            _ => 0.0,
+        };
+        (self.position + elapsed * self.rate).clamp(0.0, self.duration.unwrap_or(f64::MAX))
     }
 }
 
@@ -84,7 +100,9 @@ mod tests {
             Some(Playback {
                 state: State::Playing,
                 position: 65.4,
-                duration: Some(5400.0)
+                duration: Some(5400.0),
+                rate: 1.0,
+                reported: None,
             })
         );
     }

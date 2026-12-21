@@ -67,11 +67,20 @@ pub fn parse(msg: &str) -> Option<HashMap<String, String>> {
 
 /// Sends an M-SEARCH for renderers and gathers the answers for `wait` (one per device, by USN).
 pub async fn search(target: Target, wait: Duration) -> std::io::Result<Vec<Answer>> {
+    let sock = discover(target, RENDERER, wait).await?;
+    collect(sock, wait).await
+}
+
+pub(super) async fn discover(
+    target: Target,
+    service: &str,
+    wait: Duration,
+) -> std::io::Result<UdpSocket> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.set_multicast_ttl_v4(target.ttl)?;
     sock.set_multicast_loop_v4(true)?;
     let mx = wait.as_secs().clamp(1, 5) as u32;
-    let msg = m_search(RENDERER, mx);
+    let msg = m_search(service, mx);
     // UDP may drop one; the spec suggests sending more than once. Out of every LAN interface too: under a VPN that
     // takes all traffic, the group's route is the tunnel's (WireGuard's 0.0.0.0/0), where no TV answers.
     let lans: Vec<_> = crate::find::scan::interfaces()
@@ -90,6 +99,10 @@ pub async fn search(target: Target, wait: Duration) -> std::io::Result<Vec<Answe
         let _ = s.set_multicast_if_v4(&std::net::Ipv4Addr::UNSPECIFIED);
         sock.send_to(msg.as_bytes(), target.to).await?;
     }
+    Ok(sock)
+}
+
+async fn collect(sock: UdpSocket, wait: Duration) -> std::io::Result<Vec<Answer>> {
     let mut found: Vec<Answer> = Vec::new();
     let mut buf = vec![0u8; 4096];
     let until = tokio::time::Instant::now() + wait;

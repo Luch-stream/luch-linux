@@ -26,11 +26,14 @@ pub mod mdns_own;
 pub mod ssdp;
 pub mod wfd;
 mod xml;
+pub mod youtube;
 
 #[cfg(test)]
 pub(crate) mod fake_cast;
 #[cfg(test)]
 pub(crate) mod fake_dlna;
+#[cfg(test)]
+pub(crate) mod fake_youtube;
 #[cfg(test)]
 mod tests;
 
@@ -612,9 +615,7 @@ impl Media {
             }),
             Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
             Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),
-            Some("open_app") => {
-                Err("this TV cannot open YouTube from here: only a Luch receiver can".into())
-            }
+            Some("open_app") => Err("an app needs its own transport, not a media URL".into()),
             _ => Err("nothing this TV can play".into()),
         }
     }
@@ -639,6 +640,7 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 pub struct Session {
     asks: mpsc::Sender<(Ask, Reply)>,
     state: watch::Receiver<Value>,
+    youtube: Option<youtube::Remote>,
 }
 
 impl Session {
@@ -687,6 +689,7 @@ pub fn session() -> (Session, Ends, mpsc::UnboundedReceiver<Value>) {
         Session {
             asks: atx,
             state: wrx,
+            youtube: None,
         },
         Ends {
             asks: arx,
@@ -877,6 +880,7 @@ pub fn local_for(tv: IpAddr) -> std::io::Result<IpAddr> {
 pub struct Tvs {
     devices: Mutex<HashMap<String, (Device, Instant)>>,
     sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+    pub youtube: youtube::Starting,
     pub refresh: Notify,
     /// AirPlay announcements (the id their announcement makes, RAOP or not) known from our own mDNS listener alone
     /// (mdns_own.rs), not from Avahi.
@@ -1115,9 +1119,14 @@ impl Tvs {
     }
 
     pub async fn stop(&self, row: &str) -> Option<Result<Value, String>> {
-        let r = self.ask(row, Ask::Stop).await;
-        self.sessions.lock().await.remove(row);
-        r
+        let session = self.with(row, Clone::clone).await?;
+        let result = session.ask(Ask::Stop).await;
+        // A later cast may already own the row by the time the TV answers.
+        let mut all = self.sessions.lock().await;
+        if all.get(row).is_some_and(|s| s.same(&session)) {
+            all.remove(row);
+        }
+        Some(result)
     }
 }
 

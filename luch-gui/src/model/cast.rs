@@ -192,6 +192,7 @@ impl Model {
         // Shown at once; the receiver's next state confirms it.
         if let Some(Casting::Media(p)) = self.casts.get_mut(id) {
             p.position = position;
+            p.reported = Some(std::time::Instant::now());
         }
         let command = format!(r#"{{"do":"seek","pos":{}}}"#, position.round() as u64);
         vec![Command::MediaCommand(id.into(), command)]
@@ -235,6 +236,8 @@ mod tests {
             state: State::Playing,
             position,
             duration: Some(100.0),
+            rate: 1.0,
+            reported: None,
         }
     }
 
@@ -291,6 +294,37 @@ mod tests {
         assert_eq!(m.casting("tv"), Some(&Casting::Media(playing(3.0))));
         m.media("tv", None);
         assert_eq!(m.casting("tv"), None);
+    }
+
+    #[test]
+    fn youtube_app_is_not_controlled_but_media_is() {
+        let mut m = Model::default();
+        let link = vec!["https://www.youtube.com/watch?v=example".into()];
+        assert_eq!(
+            m.cast("tv", link.clone()),
+            [Command::Cast("tv".into(), link.clone())]
+        );
+        m.cast_answered("tv", Ok("app".into()));
+        assert_eq!(m.casting("tv"), None);
+
+        m.cast("tv", link);
+        m.cast_answered("tv", Ok("media".into()));
+        m.media("tv", Some(playing(3.0)));
+        assert_eq!(
+            m.play_pause("tv"),
+            [Command::MediaCommand(
+                "tv".into(),
+                r#"{"do":"toggle"}"#.into()
+            )]
+        );
+        assert_eq!(
+            m.seek("tv", 42.0),
+            [Command::MediaCommand(
+                "tv".into(),
+                r#"{"do":"seek","pos":42}"#.into()
+            )]
+        );
+        assert_eq!(m.stop_cast("tv"), [Command::StopCast("tv".into())]);
     }
 
     #[test]

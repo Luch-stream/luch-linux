@@ -42,6 +42,7 @@ B.webRequest.onHeadersReceived.addListener(
 );
 B.webNavigation &&
   B.webNavigation.onCommitted.addListener((d) => {
+    forgetYouTubePage(d);
     toSweep.add(d.tabId); // a frame with another page: all frames are asked about episodes again
     if (d.frameId === 0) {
       seen.delete(d.tabId);
@@ -52,7 +53,9 @@ B.webNavigation &&
       seen.set(d.tabId, seen.get(d.tabId).filter((s) => s.frameId !== d.frameId));
     }
   });
+B.webNavigation?.onHistoryStateUpdated?.addListener(forgetYouTubePage);
 B.tabs.onRemoved.addListener((tabId) => {
+  forgetYouTubePage({ tabId, frameId: 0 });
   seen.delete(tabId);
   subsSeen.delete(tabId);
   pieces.delete(tabId);
@@ -125,6 +128,26 @@ const casts = new (class extends Map {
   }
 })();
 
+// Until the host acknowledges the new video, receiver events may still belong to the previous one.
+const youtubeAsks = new Map();
+
+function endCastInPage(receiver, c, reason) {
+  toTab(c.tabId, { luch: "state", receiver, state: { state: "stopped", reason }, seq: c.seq }, c.frameId);
+}
+
+function detachCast(receiver, c, reason) {
+  casts.delete(receiver);
+  endCastInPage(receiver, c, reason);
+}
+
+function forgetYouTubePage({ tabId, frameId, url }) {
+  const video = LuchCore.youtubeLink(url);
+  const left = (c) => c.tabId === tabId && (frameId === 0 || frameId === c.frameId) &&
+    !(frameId === c.frameId && video === c.request.url);
+  for (const [receiver, c] of casts) if (c.youtube && left(c)) detachCast(receiver, c, "page_left");
+  for (const c of youtubeAsks.values()) if (left(c)) c.detached = true;
+}
+
 // A new worker knows no cast: the mark at rest, in the ink last told.
 if (typeof matchMedia !== "function" && B.storage && B.storage.local) {
   Promise.resolve(B.storage.local.get("darkToolbar"))
@@ -152,6 +175,7 @@ function connect() {
     for (const [, f] of fetches) f.stop();
     fetches.clear();
     // Without the host no cast's state comes any more: the toolbar's mark goes back to rest.
+    for (const [receiver, c] of casts) if (c.youtube) detachCast(receiver, c);
     casts.clear();
   });
   return port;
@@ -315,6 +339,7 @@ function toTab(tabId, msg, frameId) {
 }
 
 async function onState(receiver, state) {
+  if (youtubeAsks.has(receiver)) return;
   const c = casts.get(receiver);
   if (!c) return;
   // The show moves to another TV: the old one's states are no longer the page's (its stop, once the new TV plays).
@@ -344,7 +369,7 @@ async function onState(receiver, state) {
   }
   c.state = state;
   showTray();
-  const next = LuchCore.retryVia(c.tried, state);
+  const next = !c.youtube && LuchCore.retryVia(c.tried, state);
   if (next) {
     // The TV could not fetch it (a VPN, a login): the browser passes it on instead, from the same moment, and if
     // even that fails, this computer's own network.
@@ -358,7 +383,7 @@ async function onState(receiver, state) {
   const ours = !c.asking || LuchCore.inFlightState(state, c.request.currentTime);
   // A speed chosen on the TV's own remote is the site's too: only once this cast went (a state before it, or
   // while it is asked, may be the last media's).
-  if (ours && !c.asking && c.seq !== undefined && state.by === "receiver" && typeof state.rate === "number"
+  if (!c.youtube && ours && !c.asking && c.seq !== undefined && state.by === "receiver" && typeof state.rate === "number"
     && Math.round(state.rate * 1000) / 1000 !== c.rate) {
     c.rate = Math.round(state.rate * 1000) / 1000; // the receiver's float32 as the step it was
     c.request = Object.assign({}, c.request, { playbackRate: c.rate });
@@ -450,6 +475,18 @@ async function chosenReceiver(list) {
   return list.length === 1 ? list[0].id : null;
 }
 
+// YouTube replaces the watch URL without replacing the document. The sender URL can
+// still be the first video; use the content script's current location on the same origin.
+function youtubeVideo(frameUrl, pageUrl) {
+  if (!frameUrl || !pageUrl || frameUrl === pageUrl) return LuchCore.youtubeLink(frameUrl || pageUrl);
+  try {
+    if (new URL(pageUrl).origin === new URL(frameUrl).origin) return LuchCore.youtubeLink(pageUrl);
+  } catch {
+    // An invalid page address cannot override the browser's sender.
+  }
+  return LuchCore.youtubeLink(frameUrl);
+}
+
 /** Casts the video a tab's frame describes ({video, page}) to `receiver` (or the chosen one). */
 async function castFromTab(tabId, frameId, frameUrl, req) {
   const list = await receivers();
@@ -461,14 +498,37 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   const fresh = !!(pending && pending.receiver === receiver);
   if (req.fresh && !fresh) throw Object.assign(new Error("the episode is no longer awaited"), { stale: true });
   if (fresh) req.page = Object.assign({}, req.page, { currentTime: 0, paused: false });
-  const yt = LuchCore.youtubeLink(frameUrl || (req.page && req.page.pageUrl));
+  const yt = youtubeVideo(frameUrl, req.page?.pageUrl);
   if (yt) {
-    // The TV's own YouTube app, from the same moment; the page's player stays as it is.
-    const start = Math.floor((req.page && req.page.currentTime) || 0);
-    await ask("cast", { receiver, items: [yt], options: { start, title: (req.page && req.page.title) || "" } }, CAST_WAIT_MS);
-    await B.storage.local.set({ receiver });
+    const page = req.page || {};
+    const options = { start: Math.floor(page.currentTime || 0), title: page.title || "", paused: !!page.paused };
+    const c = { tabId, frameId, frameUrl, youtube: true, request: { url: yt }, seq: ++castSeq, state: null };
+    youtubeAsks.set(receiver, c);
+    let kind;
+    try {
+      kind = await ask("cast", { receiver, items: [yt], options }, CAST_WAIT_MS);
+      // "media" means the host has installed the session for this video. Only now
+      // is a receiver snapshot unambiguous, even if the old page already detached.
+      if (kind === "media" && !c.detached && youtubeAsks.get(receiver) === c) {
+        const state = await ask("state", { receiver }, 3000).catch(() => null);
+        if (state?.state) c.state = state;
+      }
+      if (youtubeAsks.get(receiver) !== c) throw new Error("a newer cast was requested");
+    } finally {
+      if (youtubeAsks.get(receiver) === c) youtubeAsks.delete(receiver);
+    }
     const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
-    return { receiver, name, app: "youtube" };
+    const before = casts.get(receiver);
+    const track = kind === "media" && !c.detached && c.state?.state !== "stopped";
+    if (before && (!track || before.tabId !== tabId || before.frameId !== frameId)) {
+      detachCast(receiver, before, "replaced");
+    }
+    if (fresh) navPending.delete(tabId);
+    if (track) casts.set(receiver, c);
+    await B.storage.local.set({ receiver });
+    if (kind !== "media") return { receiver, name, app: "youtube" };
+    if (casts.get(receiver) !== c) return { receiver, name, youtube: true, ended: true };
+    return { receiver, name, youtube: true, url: yt, state: c.state, seq: c.seq };
   }
   const dash = LuchCore.playsDash(list.find((r) => r.id === receiver));
   // After a switch, what the page loaded since (the same frame may still list the episode before). A blob player
@@ -512,11 +572,15 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   if (nav) request.title = LuchEpisodes.titleOf(nav.nav, request.title);
   const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null,
     site: keepRates ? site : "", rate: playbackRate };
+  const previous = casts.get(receiver);
   casts.set(receiver, c);
   try {
     await castVia(receiver, c, via);
   } catch (e) {
-    casts.delete(receiver);
+    if (casts.get(receiver) === c) {
+      if (previous?.youtube) casts.set(receiver, previous);
+      else casts.delete(receiver);
+    }
     // An older Luch receiver plays HLS and files only; a DASH-only site (VK Video, ok.ru, Dzen) is said as such.
     if (src.kind === "dash" && dash !== true && /media_failed|no source/i.test(e.message)) {
       throw new Error({
@@ -526,6 +590,9 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
       }[LuchCore.langOf(req.page && req.page.lang)]);
     }
     throw e;
+  }
+  if (previous?.youtube && (previous.tabId !== tabId || previous.frameId !== frameId)) {
+    endCastInPage(receiver, previous, "replaced");
   }
   if (fresh) navPending.delete(tabId);
   if (pageRate !== 1) await rememberSiteRate(c.site, playbackRate);
@@ -568,6 +635,7 @@ async function siteOf(tabId, frameUrl) {
 async function recast(receiver, url, start) {
   const c = casts.get(receiver);
   if (!c) throw new Error("nothing cast to that receiver");
+  if (c.youtube) return {}; // never cast the page's CDN stream or an ad
   // The same <video> got the next episode the TV asked for: from its start, and its own episodes once the page says.
   const p = navPending.get(c.tabId);
   if (p && p.receiver === receiver && url) {
@@ -725,7 +793,7 @@ function nearFrames(c) {
 /** Sends the cast's episodes again when they changed (the list came late, another episode plays now). */
 async function refreshNav(receiver) {
   const c = casts.get(receiver);
-  if (!c || c.noNav) return;
+  if (!c || c.noNav || c.youtube) return;
   const nav = await probeNav(c.tabId, c.frameId, nearFrames(c));
   if (casts.get(receiver) !== c) return;
   c.nav = nav;
@@ -751,7 +819,7 @@ function navFailed(receiver, why) {
 async function onGo(receiver, to) {
   const c = casts.get(receiver);
   // Not this browser's cast: another browser (the same host, another profile) may have it, and answers.
-  if (!c) return;
+  if (!c || c.youtube) return;
   to = to === "prev" ? "prev" : "next";
   if (!c.nav || !c.nav.nav[to]) return navFailed(receiver, "no such episode on the page");
   const hostOf = (u) => {
@@ -935,8 +1003,10 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return moveShow(msg.receiver, msg.to);
       case "stop":
         for (const [t, p] of navPending) if (p.receiver === msg.receiver) navPending.delete(t);
-        casts.delete(msg.receiver);
+        const c = casts.get(msg.receiver);
+        if (!c?.youtube) casts.delete(msg.receiver);
         await ask("stop", { receiver: msg.receiver });
+        if (c?.youtube && casts.get(msg.receiver) === c) detachCast(msg.receiver, c);
         return {};
       case "active": {
         // The episode the TV asked for, in a new frame or page of the tab: it casts its video from the start.
@@ -944,9 +1014,11 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         if (p) return { receiver: p.receiver, takeover: true, wait: Math.max(0, NAV_GIVE_UP_MS - (Date.now() - p.at)) };
         // Otherwise only the frame that cast, reloaded: another page in the tab starts afresh.
         for (const [receiver, c] of casts) {
-          if (c.tabId !== tabId || c.frameUrl !== sender.url) continue;
+          if (c.tabId !== tabId) continue;
+          if (c.youtube ? c.frameId !== sender.frameId || c.request.url !== youtubeVideo(sender.url, msg.pageUrl)
+            : c.frameUrl !== sender.url) continue;
           c.frameId = sender.frameId; // a reloaded iframe has a new one
-          return { receiver, state: c.state, seq: c.seq };
+          return { receiver, state: c.state, seq: c.seq, ...(c.youtube ? { youtube: true, url: c.request.url } : {}) };
         }
         return {};
       }

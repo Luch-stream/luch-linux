@@ -56,7 +56,7 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
   const chrome = {
     runtime: { connectNative: () => port, onMessage: ev("message"), id: "luch" },
     webRequest: { onHeadersReceived: ev("headers") },
-    webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => frames },
+    webNavigation: { onCommitted: ev("committed"), onHistoryStateUpdated: ev("history"), getAllFrames: async () => frames },
     tabs: {
       onRemoved: ev("removed"),
       get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime", favIconUrl, incognito }),
@@ -112,7 +112,8 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
   /** The episode's wait runs out (its 25 s timer, run now). */
   const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
   const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
-  return { gone: () => hostGone({ error: { message: "gone" } }), icons, store, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
+  const history = (frameId, url) => on.history({ tabId: TAB, frameId, url });
+  return { history, gone: () => hostGone({ error: { message: "gone" } }), icons, store, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -133,6 +134,101 @@ async function casting(b) {
   assert.equal(r.ok, true, r.error);
   return r;
 }
+
+const YOUTUBE = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+const castYouTube = (b) => b.ask(castMsg("blob:youtube", 42.8, { page: {
+  title: "Video", pageUrl: YOUTUBE, currentTime: 42.8, paused: true, subs: ["https://cdn.example/sub.vtt"],
+} }), { frameId: 4, url: YOUTUBE });
+
+test("only media tracks YouTube, with state and commands but no headers, browser relay, or fallback", async () => {
+  const b = browser(() => null, {
+    stored: { relay: "browser", trusted: ["tv"] },
+    answer: (m) => m.op === "state" ? { ok: { state: "paused", pos: 42, dur: 100 } } : null,
+  });
+  const r = await castYouTube(b);
+  assert.equal(r.youtube, true);
+  assert.equal(r.app, undefined);
+  assert.deepEqual(r.state, { state: "paused", pos: 42, dur: 100 });
+  assert.deepEqual(b.casts()[0].items, [YOUTUBE]);
+  assert.deepEqual(b.casts()[0].options, { start: 42, title: "Video", paused: true });
+  const sender = { frameId: 4, url: YOUTUBE };
+  assert.equal((await b.ask({ op: "active" }, sender)).youtube, true);
+  for (const cmd of [{ do: "play" }, { do: "pause" }, { do: "seek", pos: 52 }]) {
+    assert.equal((await b.ask({ op: "cmd", receiver: "tv", cmd }, sender)).ok, true);
+    assert.deepEqual(b.host.at(-1).cmd, cmd);
+  }
+  await b.ask({ op: "recast", receiver: "tv", url: "https://cdn.example/ad.mp4" }, sender);
+  b.event({ event: "state", receiver: "tv", state: { state: "error", reason: "bad_link" } });
+  await b.poll();
+  assert.equal(b.casts().length, 1);
+  assert.equal(b.injected.length, 0);
+  assert.equal(b.toFrames.at(-1).msg.state.state, "error");
+  b.event({ event: "state", receiver: "tv", state: { state: "stopped" } });
+  assert.equal((await b.ask({ op: "active" }, sender)).receiver, undefined);
+});
+
+test("a second YouTube video in the same document uses the current watch link, not the initial sender URL", async () => {
+  const b = browser(() => null);
+  const next = "https://www.youtube.com/watch?v=anotherVideo";
+  await castYouTube(b);
+  b.history(4, next);
+  const sender = { frameId: 4, url: YOUTUBE };
+  const page = { pageUrl: next + "&list=queue", currentTime: 3, paused: false };
+  await b.ask(castMsg("blob:youtube", 3, { page }), sender);
+  assert.deepEqual(b.casts()[1].items, [next]);
+  assert.equal(b.casts()[1].options.start, 3);
+  assert.equal((await b.ask({ op: "active", pageUrl: next }, sender)).url, next);
+  assert.equal((await b.ask({ op: "active", pageUrl: YOUTUBE }, sender)).receiver, undefined);
+});
+
+test("old progress during a new YouTube request cannot seed its timeline", async () => {
+  let second = false;
+  const b = browser(() => null, {
+    inFlight(m, event) {
+      if (second && m.op === "cast") event({ event: "state", receiver: "tv", state: { state: "playing", pos: 67, dur: 300 } });
+    },
+    answer: (m) => m.op === "state" ? { ok: { state: "playing", pos: 3, dur: 90 } } : null,
+  });
+  await castYouTube(b);
+  second = true;
+  const next = "https://www.youtube.com/watch?v=anotherVideo";
+  b.history(4, next);
+  const r = await b.ask(castMsg("blob:youtube", 3, { page: { pageUrl: next, currentTime: 3 } }), { frameId: 4, url: next });
+  assert.equal(r.state.dur, 90);
+  assert.equal(r.state.pos, 3);
+});
+
+test("a rejected YouTube stop does not detach the controls", async () => {
+  const b = browser(() => null, { answer: (m) => m.op === "stop" ? { error: "not paused" } : null });
+  await castYouTube(b);
+  const sender = { frameId: 4, url: YOUTUBE };
+  assert.equal((await b.ask({ op: "stop", receiver: "tv" }, sender)).ok, false);
+  assert.equal((await b.ask({ op: "active" }, sender)).youtube, true);
+});
+
+test("leaving a managed YouTube video or losing the host releases the page", async () => {
+  const b = browser(() => null);
+  const sender = { frameId: 4, url: YOUTUBE };
+  await castYouTube(b);
+  b.history(4, YOUTUBE + "&t=45");
+  assert.equal((await b.ask({ op: "active" }, sender)).receiver, "tv");
+  b.history(4, "https://www.youtube.com/watch?v=anotherVideo");
+  assert.equal((await b.ask({ op: "active" }, sender)).receiver, undefined);
+  assert.equal(b.toFrames.at(-1).msg.state.reason, "page_left");
+  assert.equal(b.host.some((m) => m.op === "stop"), false);
+  await castYouTube(b);
+  b.gone();
+  assert.equal(b.toFrames.at(-1).msg.state.state, "stopped");
+});
+
+test("YouTube app acknowledgements and older host successes remain untracked", async () => {
+  for (const ok of ["app", "open_app", true, null]) {
+    const b = browser(() => null, { answer: (m) => m.op === "cast" && { ok } });
+    const r = await castYouTube(b);
+    assert.equal(r.app, "youtube");
+    assert.equal((await b.ask({ op: "active" }, { frameId: 4, url: YOUTUBE })).receiver, undefined);
+  }
+});
 
 test("the cast carries the site's episodes, and the TV's title says which", async () => {
   const b = browser(site());
