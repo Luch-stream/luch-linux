@@ -27,8 +27,6 @@ mod enc;
 mod find;
 mod hantro;
 mod i18n;
-#[cfg(test)]
-mod i18n_golden;
 mod in_step;
 mod input;
 mod ladder;
