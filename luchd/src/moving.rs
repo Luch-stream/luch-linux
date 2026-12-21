@@ -14,7 +14,7 @@ use luch_proto::handover::{self, Did, Handover, Item, Plan, Tv};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use crate::tv;
+use crate::{i18n, tv};
 
 /// The ways a show of this screen may move to (`MoveShow`): not DLNA, whose screen is seconds late (tv/live_ts.rs), a
 /// last resort `Mirror` takes only for a TV that has nothing else.
@@ -259,25 +259,12 @@ pub const TRACKS_WITHIN: Duration = Duration::from_secs(5);
 /// The move's words (luch-proto's, English) in the person's language (`update::lang`), as luchd's other notes are:
 /// "Moved to X", "Could not move to X: why. Still on Y." with luch-proto's own reasons translated too.
 pub fn words_in(lang: &str, words: &str) -> String {
-    let (moved, failed, still, no_start, no_start_30) = match lang {
-        "ru" => (
-            "Перенесено на",
-            "Не получилось перенести на",
-            "Осталось на",
-            "не начало показывать",
-            "не начало показывать за 30 с",
-        ),
-        "uk" => (
-            "Перенесено на",
-            "Не вдалося перенести на",
-            "Залишилося на",
-            "не почав показувати",
-            "не почав показувати за 30 с",
-        ),
-        _ => return words.to_string(),
-    };
+    // luch-proto's words are English already.
+    if lang == "en" {
+        return words.to_string();
+    }
     if let Some(to) = words.strip_prefix("Moved to ") {
-        return format!("{moved} {to}");
+        return i18n::tf(lang, "move-moved", &[("to", to)]);
     }
     let Some(rest) = words.strip_prefix("Could not move to ") else {
         return words.to_string();
@@ -288,13 +275,17 @@ pub fn words_in(lang: &str, words: &str) -> String {
     };
     let (to, why) = rest.split_once(": ").unwrap_or((rest.as_str(), ""));
     let why = match why {
-        "it did not start" => no_start,
-        "it did not start within 30 s" => no_start_30,
-        w => w,
+        "it did not start" => i18n::t(lang, "move-no-start"),
+        "it did not start within 30 s" => i18n::t(lang, "move-no-start-30"),
+        w => w.to_string(),
     };
     match on {
-        Some(on) => format!("{failed} {to}: {why}. {still} {on}."),
-        None => format!("{failed} {to}: {why}."),
+        Some(on) => i18n::tf(
+            lang,
+            "move-failed-still",
+            &[("to", to), ("why", &why), ("on", &on)],
+        ),
+        None => i18n::tf(lang, "move-failed", &[("to", to), ("why", &why)]),
     }
 }
 

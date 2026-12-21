@@ -16,6 +16,8 @@ use ksni::{
 };
 use tokio::sync::{mpsc, Notify};
 
+use crate::i18n;
+
 /// One show: a receiver, or the receivers of a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Show {
@@ -143,64 +145,14 @@ pub fn wanted(desktop: &str, flatpak: bool) -> bool {
     !flatpak && !shell
 }
 
-/// The menu's words, in the desktop's language.
+/// The menu's words: the desktop's language among luchd's (lang/*.ftl, `tray-*`).
 struct Words {
-    showing_on: &'static str,
-    stop: &'static str,
-    stop_on: &'static str,
-    stop_all: &'static str,
-    open: &'static str,
-    show_here: &'static str,
-    no_tvs: &'static str,
-    settings: &'static str,
-    autostart: &'static str,
-    quit: &'static str,
-    allow_fast: &'static str,
+    lang: &'static str,
 }
 
 fn words(locale: &str) -> Words {
-    if locale.starts_with("uk") {
-        Words {
-            showing_on: "Показ на {}",
-            stop: "Зупинити показ",
-            stop_on: "Зупинити показ на {}",
-            stop_all: "Зупинити все",
-            open: "Відкрити Luch",
-            show_here: "Показати екран на",
-            no_tvs: "Телевізорів поки не знайдено",
-            settings: "Налаштування",
-            autostart: "Запускати при вході в систему",
-            quit: "Вимкнути Luch",
-            allow_fast: "Знову дозволити швидкий режим (запитає пароль)",
-        }
-    } else if locale.starts_with("ru") {
-        Words {
-            showing_on: "Идёт показ на {}",
-            stop: "Остановить показ",
-            stop_on: "Остановить показ на {}",
-            stop_all: "Остановить всё",
-            open: "Открыть Луч",
-            show_here: "Показать экран на",
-            no_tvs: "Телевизоры пока не найдены",
-            settings: "Настройки",
-            autostart: "Запускать при входе в систему",
-            quit: "Выйти из Луча",
-            allow_fast: "Разрешить быстрый режим снова (спросит пароль)",
-        }
-    } else {
-        Words {
-            showing_on: "Showing on {}",
-            stop: "Stop showing",
-            stop_on: "Stop showing on {}",
-            stop_all: "Stop all",
-            open: "Open Luch",
-            show_here: "Show this screen on",
-            no_tvs: "No TVs found yet",
-            settings: "Settings",
-            autostart: "Start at login",
-            quit: "Quit Luch",
-            allow_fast: "Allow the fast mode again (asks for the password)",
-        }
+    Words {
+        lang: crate::i18n::of_locale(locale),
     }
 }
 
@@ -266,7 +218,11 @@ impl Tray {
             return String::new();
         }
         let names: Vec<&str> = self.shows.iter().map(|s| s.name.as_str()).collect();
-        self.words.showing_on.replace("{}", &names.join(", "))
+        i18n::tf(
+            self.words.lang,
+            "tray-showing-on",
+            &[("names", &names.join(", "))],
+        )
     }
 
     /// A menu item that stops `shows`.
@@ -291,12 +247,12 @@ impl Tray {
         let free: Vec<&Tv> = self.tvs.iter().filter(|tv| !busy(tv)).collect();
         if free.is_empty() {
             return if self.shows.is_empty() {
-                vec![Tray::note(self.words.no_tvs)]
+                vec![Tray::note(&i18n::t(self.words.lang, "tray-no-tvs"))]
             } else {
                 Vec::new()
             };
         }
-        let mut items = vec![Tray::note(self.words.show_here)];
+        let mut items = vec![Tray::note(&i18n::t(self.words.lang, "tray-show-here"))];
         items.extend(free.into_iter().map(|tv| {
             let id = tv.id.clone();
             StandardItem {
@@ -332,22 +288,30 @@ impl Tray {
     fn own_items(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
         if self.fast {
-            items.push(Tray::item(self.words.allow_fast, |tray| {
-                let _ = tray.asked.send(Asked::AllowFast);
-            }));
+            items.push(Tray::item(
+                &i18n::t(self.words.lang, "tray-allow-fast"),
+                |tray| {
+                    let _ = tray.asked.send(Asked::AllowFast);
+                },
+            ));
             items.push(MenuItem::Separator);
         }
         if self.window {
-            items.push(Tray::item(self.words.open, |tray| tray.open()));
-            items.push(Tray::item(self.words.settings, |tray| {
-                let token = ksni::current_xdg_activation_token();
-                let _ = tray.asked.send(Asked::Settings(token));
+            items.push(Tray::item(&i18n::t(self.words.lang, "tray-open"), |tray| {
+                tray.open()
             }));
+            items.push(Tray::item(
+                &i18n::t(self.words.lang, "tray-settings"),
+                |tray| {
+                    let token = ksni::current_xdg_activation_token();
+                    let _ = tray.asked.send(Asked::Settings(token));
+                },
+            ));
             items.push(MenuItem::Separator);
         }
         if let Some(on) = self.autostart {
             let autostart = CheckmarkItem {
-                label: self.words.autostart.into(),
+                label: i18n::t(self.words.lang, "tray-autostart"),
                 checked: on,
                 activate: Box::new(move |tray: &mut Tray| {
                     let _ = tray.asked.send(Asked::Autostart(!on));
@@ -356,7 +320,7 @@ impl Tray {
             };
             items.push(autostart.into());
         }
-        items.push(Tray::item(self.words.quit, |tray| {
+        items.push(Tray::item(&i18n::t(self.words.lang, "tray-quit"), |tray| {
             let _ = tray.asked.send(Asked::Quit);
         }));
         items
@@ -383,7 +347,10 @@ impl Tray {
             if !only.levels.is_empty() {
                 items.push(Tray::note(&only.levels));
             }
-            items.push(Tray::stops(self.words.stop.into(), vec![only.clone()]));
+            items.push(Tray::stops(
+                i18n::t(self.words.lang, "tray-stop"),
+                vec![only.clone()],
+            ));
             return items;
         }
         let mut items: Vec<MenuItem<Self>> = self
@@ -396,11 +363,14 @@ impl Tray {
             items.push(MenuItem::Separator);
         }
         items.extend(self.shows.iter().map(|s| {
-            let label = self.words.stop_on.replace("{}", &s.name);
+            let label = i18n::tf(self.words.lang, "tray-stop-on", &[("name", &s.name)]);
             Tray::stops(label, vec![s.clone()])
         }));
         items.push(MenuItem::Separator);
-        items.push(Tray::stops(self.words.stop_all.into(), self.shows.clone()));
+        items.push(Tray::stops(
+            i18n::t(self.words.lang, "tray-stop-all"),
+            self.shows.clone(),
+        ));
         items
     }
 }
