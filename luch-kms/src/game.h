@@ -2,6 +2,7 @@
 // connects to, its buffers as textures, and the newest frame. Included by kms.c, whose egl_import and Source it uses.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../luch-vkcap/vkcap.h"
+#include "gamescope.h"
 #include <linux/sync_file.h>
 #include <stddef.h>
 #include <sys/ioctl.h>
@@ -9,7 +10,7 @@
 #include <sys/un.h>
 
 typedef struct {
-    int listener, fd; uid_t uid;
+    int listener, fd; uid_t uid; uint32_t app; int always;
     Source s[VKCAP_BUFFERS]; uint64_t gen;
     int held, next, next_sync;     // the buffer shown last (kept for a repeat), the newest one not shown yet, its sync file
     int64_t next_present, seen_at; // µs
@@ -20,6 +21,7 @@ typedef struct {
 static void game_listen(Game *g, uid_t uid) {
     memset(g, 0, sizeof *g);
     g->fd = g->listener = g->held = g->next = g->next_sync = g->done = -1; g->uid = uid;
+    g->always = getenv("LUCH_KMS_GAMES_ALWAYS") != NULL;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "luch-vkcap-%u", (unsigned)uid);
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -52,8 +54,8 @@ static void game_buffers(Game *g, EGLDisplay d, const VkcapMsg *m, int *fds, int
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         img_to_tex(GL_TEXTURE_EXTERNAL_OES, img);
     }
-    g->gen = m->gen;
-    fprintf(stderr, "luch-kms: frames from the game itself, %ux%u, modifier 0x%llx\n", m->w, m->h, (unsigned long long)m->modifier);
+    g->gen = m->gen; g->app = m->app;
+    fprintf(stderr, "luch-kms: frames from the game itself (app %u), %ux%u, modifier 0x%llx\n", m->app, m->w, m->h, (unsigned long long)m->modifier);
 }
 
 /// Takes in what the game sent; the newest frame wins, the ones it passes go back.
@@ -89,8 +91,13 @@ static void game_hear(Game *g, EGLDisplay d, int64_t now) {
     }
 }
 
-/// Whether the game draws now (otherwise the screen is taken, as without a game).
-static int game_live(const Game *g, int64_t now) { return g->fd >= 0 && g->gen && g->seen_at && now - g->seen_at < 250000; }
+/// Whether the game draws now and has the screen to itself (otherwise the screen is taken, as without a game).
+/// LUCH_KMS_GAMES_ALWAYS=1: whatever is on the screen, for a test.
+static int game_live(const Game *g, int64_t now) {
+    uint32_t alone = atomic_load(&alone_app);
+    return g->fd >= 0 && g->gen && g->seen_at && now - g->seen_at < 250000 &&
+           (g->always || (alone && (!g->app || g->app == alone)));
+}
 
 /// The game's picture to send now: its newest, else the last one again. The GPU waits for the game's own work on it.
 static Source *game_take(Game *g, EGLDisplay d, int64_t *present) {

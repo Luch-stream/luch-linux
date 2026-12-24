@@ -12,6 +12,7 @@ typedef struct {
     uint64_t modifier;
     uint32_t offset[VKCAP_BUFFERS], pitch[VKCAP_BUFFERS];
     uint64_t gen;               // of the buffers: a RELEASE or FRAME of older ones is dropped
+    uint32_t app, spare;         // BUFS: the game's Steam id (SteamAppId), 0 unknown
     int64_t present_ns;         // FRAME: CLOCK_MONOTONIC at vkQueuePresentKHR; its sync file in SCM_RIGHTS
 } VkcapMsg;
 #endif

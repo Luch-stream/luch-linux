@@ -222,6 +222,8 @@ static VkSemaphore capture(Dev *d, Swap *s, VkQueue q, const VkPresentInfoKHR *p
     if (sock < 0) return 0;
     if (told != s) {
         VkcapMsg m = { .type = VKCAP_BUFS, .w = s->w, .h = s->h_px, .fourcc = fourcc_of(s->format), .count = VKCAP_BUFFERS, .modifier = s->modifier, .gen = s->gen };
+        const char *app = getenv("SteamAppId");
+        m.app = app ? strtoul(app, NULL, 10) : 0;
         int fds[VKCAP_BUFFERS];
         for (int i = 0; i < VKCAP_BUFFERS; i++) { fds[i] = s->buf[i].fd; m.offset[i] = s->offset[i]; m.pitch[i] = s->pitch[i]; s->buf[i].taken = 0; }
         if (say(&m, fds, VKCAP_BUFFERS)) return 0;

@@ -1244,7 +1244,9 @@ int luch_kms_main(int argc, char **argv) {
 
     Game game;
     const char *uid_env = getenv("LUCH_KMS_GAMES"); // whose games may hand their frames over
-    game_listen(&game, uid_env ? (uid_t)atoi(uid_env) : getuid());
+    uid_t games_of = uid_env ? (uid_t)atoi(uid_env) : getuid();
+    game_listen(&game, games_of);
+    gamescope_start(games_of);
     signal(SIGPIPE, SIG_IGN);
 
     for (;;) {
