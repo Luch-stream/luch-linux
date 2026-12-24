@@ -923,15 +923,16 @@ static uint32_t find_plane(int fd, uint32_t *crtc) {
 enum { SCALE_FIT, SCALE_FILL, SCALE_STRETCH };
 
 // What every encoder of luch-kms is opened with, VA-API or CPU: no B-frames, one reference, an IDR only when asked
-// (infinite GOP), CBR in a one-frame VBV, BT.709 limited range.
-static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS) {
+// (infinite GOP), CBR, BT.709 limited range.
+static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS, int strict) {
     c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
     c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
-    // CBR in a VBV of one frame, or of LUCH_KMS_BURST_KB: a picture in fast motion then takes more than its share, paid
-    // back by the next ones, so the rate stays (a higher peak rate instead filled a Wi-Fi: 85 Mbit/s at 120 fps).
+    // CBR in a VBV of three frames: a picture in fast motion may take three times its share, paid back by the next
+    // ones, so the rate stays (a higher peak rate instead filled a Wi-Fi: 85 Mbit/s at 120 fps). One frame for a sink that
+    // was promised a profile (Miracast: its buffer is small). LUCH_KMS_BURST_KB=N sets the buffer, for measuring.
     const char *burst = getenv("LUCH_KMS_BURST_KB");
-    int64_t one = (int64_t)KBPS * 1000 / FPS, big = burst ? atoll(burst) * 8000 : 0;
+    int64_t one = (int64_t)KBPS * 1000 / FPS, big = burst && *burst ? atoll(burst) * 8000 : strict ? one : 3 * one;
     c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)(big > one ? big : one);
     c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
     c->compression_level = 7;
@@ -966,7 +967,7 @@ static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const c
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) { snprintf(why, n, "%s not available (FFmpeg built without it)", name); return -1; }
     AVCodecContext *c = avcodec_alloc_context3(codec);
-    encoder_settings(c, W, H, FPS, KBPS);
+    encoder_settings(c, W, H, FPS, KBPS, profile != NULL);
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     AVDictionary *o = NULL;
     luch_nvenc_options(&o, profile);
@@ -1022,7 +1023,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
             r = AVERROR_ENCODER_NOT_FOUND; failed = *codec_name; missing = 1;
         } else {
             c = avcodec_alloc_context3(codec);
-            encoder_settings(c, W, H, FPS, KBPS);
+            encoder_settings(c, W, H, FPS, KBPS, profile != NULL);
             c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);
             AVDictionary *o = NULL;
             av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
@@ -1071,7 +1072,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
         else fprintf(stderr, "luch-kms: %s%s%s; H.264 on the CPU (%s) instead\n", va_why, nv_why[0] ? "; " : "", nv_why,
                      *codec_name);
         c = avcodec_alloc_context3(codec);
-        encoder_settings(c, W, H, FPS, KBPS);
+        encoder_settings(c, W, H, FPS, KBPS, profile != NULL);
         c->pix_fmt = AV_PIX_FMT_YUV420P;
         AVDictionary *o = NULL;
         if (!strcmp(*codec_name, "libx264")) {
