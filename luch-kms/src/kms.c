@@ -18,6 +18,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define EGL_EGLEXT_PROTOTYPES
 #define GL_GLEXT_PROTOTYPES
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // accept4, struct ucred (game.h)
+#endif
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -224,8 +227,27 @@ static EGLDisplay egl_init(const char *render) {
     if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL))
         DIE("EGL init failed on %s (EGL error 0x%x)", render ? render : "the default GPU", eglGetError());
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    // A high-priority context where the driver has one (EGL_IMG_context_priority; radeonsi, iris; root may ask): the
+    // convert is a short pass that would otherwise wait in the GPU's queue behind a game's frames (a Steam Deck in a
+    // game: 12 ms of 20 waiting). LUCH_KMS_PRIORITY=high|medium|low|none picks it, for measuring.
+    const char *exts = eglQueryString(d, EGL_EXTENSIONS);
+    const char *want = getenv("LUCH_KMS_PRIORITY");
+    if (!want || !*want) want = "high";
+    EGLint level = !strcmp(want, "low") ? 0x3103 : !strcmp(want, "medium") ? 0x3102 : 0x3101;
+    int prio = exts && strstr(exts, "EGL_IMG_context_priority") && strcmp(want, "none") != 0;
+    EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE, EGL_NONE, EGL_NONE };
+    if (prio) { ctx_attr[2] = 0x3100; ctx_attr[3] = level; } // EGL_CONTEXT_PRIORITY_LEVEL_IMG
     EGLContext ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT && prio) { // refused: an ordinary one
+        ctx_attr[2] = EGL_NONE;
+        ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+    }
+    if (ctx != EGL_NO_CONTEXT) {
+        EGLint got = 0x3102;
+        if (prio) eglQueryContext(d, ctx, 0x3100, &got);
+        fprintf(stderr, "luch-kms: GPU context priority %s\n",
+                !prio ? "default" : got == 0x3101 ? "high" : got == 0x3103 ? "low" : "medium");
+    }
     // The shaders are GLSL ES 3.00 with external images: a GPU whose driver has no OpenGL ES 3 (LUCH-B4: nouveau on
     // an older NVIDIA), or no config-less context, cannot convert the screen. Said with what the driver is.
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
@@ -464,6 +486,8 @@ typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; in
 /// Separate caches, one a plane: a new buffer of a plane or of the cursor must never evict another one being sampled,
 /// and a plane's buffers stay imported when the planes under it come and go.
 typedef struct { Source s[8]; int next; } Cache;
+
+#include "game.h"
 static Cache plane_cache[MAX_PLANES], cursor_cache;
 
 static Target *software_target(EGLDisplay d, int W, int H) {
@@ -904,7 +928,11 @@ static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS)
     c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
     c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
-    c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)((int64_t)KBPS * 1000 / FPS);
+    // CBR in a VBV of one frame, or of LUCH_KMS_BURST_KB: a picture in fast motion then takes more than its share, paid
+    // back by the next ones, so the rate stays (a higher peak rate instead filled a Wi-Fi: 85 Mbit/s at 120 fps).
+    const char *burst = getenv("LUCH_KMS_BURST_KB");
+    int64_t one = (int64_t)KBPS * 1000 / FPS, big = burst ? atoll(burst) * 8000 : 0;
+    c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)(big > one ? big : one);
     c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
     c->compression_level = 7;
 }
@@ -999,6 +1027,19 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
             AVDictionary *o = NULL;
             av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
             av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+            // The driver's speed/quality level. Mesa's radeonsi takes 1 as its speed preset (a Steam Deck: 1080p
+            // in 4.8 ms, not 9.6); Intel's driver reads 1 as its best quality, so only radeonsi gets it by default.
+            // LUCH_KMS_QUALITY=N sets it on any driver, for measuring.
+            const char *q = getenv("LUCH_KMS_QUALITY");
+            if (q && *q) c->compression_level = atoi(q);
+            else {
+                AVVAAPIDeviceContext *va = (AVVAAPIDeviceContext *)((AVHWDeviceContext *)va_dev->data)->hwctx;
+                const char *vendor = vaQueryVendorString(va->display);
+                if (vendor && strstr(vendor, "Mesa") && strstr(vendor, "radeonsi")) {
+                    c->compression_level = 1;
+                    fprintf(stderr, "luch-kms: the encoder's speed preset (radeonsi)\n");
+                }
+            }
             if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
             r = avcodec_open2(c, codec, &o);
             av_dict_free(&o);
@@ -1188,7 +1229,8 @@ int luch_kms_main(int argc, char **argv) {
     // LUCH_ENCODER=fail-after:N: the encoder breaks after N pictures, for a test of luchd's ladder mid-show.
     const char *fail_env = getenv("LUCH_ENCODER");
     long fail_after = fail_env && !strncmp(fail_env, "fail-after:", 11) ? atol(fail_env + 11) : 0;
-    double s_grab = 0, s_conv = 0, s_enc = 0;
+    double s_grab = 0, s_conv = 0, s_enc = 0, s_game = 0, s_bytes = 0;
+    int game_frames = 0, big = 0, game_was = 0;
     int64_t stat_t = mono_us();
     // The last frame again while the screen is still: at fps/2, or as asked (a Miracast sink wants every frame).
     // At most max_fps pictures a second on a faster screen (a sink buffers frames, so more is only delay).
@@ -1200,17 +1242,37 @@ int luch_kms_main(int argc, char **argv) {
     // leave the receiver with no picture and luchd with no reason.
     Unread unread = {0};
 
+    Game game;
+    const char *uid_env = getenv("LUCH_KMS_GAMES"); // whose games may hand their frames over
+    uid_t games_of = uid_env ? (uid_t)atoi(uid_env) : getuid();
+    game_listen(&game, games_of);
+    gamescope_start(games_of);
+    signal(SIGPIPE, SIG_IGN);
+
     for (;;) {
         // Control: 'k' = IDR, EOF = quit. The 1 ms poll is also the flip-detection tick.
-        struct pollfd pfd = { .fd = bench ? -1 : 0, .events = POLLIN };
-        if (poll(&pfd, 1, 1) > 0) {
+        // A game's frame ends the wait at once.
+        struct pollfd pfd[2] = { { .fd = bench ? -1 : 0, .events = POLLIN }, { .fd = game.fd, .events = POLLIN } };
+        if (poll(pfd, 2, 1) > 0 && pfd[0].revents) {
             char cmd[16];
             ssize_t n = read(0, cmd, sizeof cmd);
             if (n <= 0) break;
             if (memchr(cmd, 'k', n)) force_idr = 1;
         }
-        int64_t t0 = mono_us();
-        if (compose) {
+        int64_t t0 = mono_us(), present = 0;
+        game_hear(&game, egl, t0);
+        Source *drawn = NULL; // the game's own picture, ahead of the screen
+        if (game_live(&game, t0)) {
+            if (!luch_kms_pace(&pace, t0, game.next >= 0, force_idr)) continue;
+            drawn = game_take(&game, egl, &present);
+        }
+        if (!!drawn != game_was) {
+            game_was = !!drawn;
+            fprintf(stderr, "luch-kms: %s\n", drawn ? "the game's frames" : "the screen's frames");
+            for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "rot"), drawn ? 0 : turns); }
+        }
+        if (drawn) count = 0;
+        else if (compose) {
             plane_buffers(card, crtc, planes, n_planes, fbs);
             // A window moved on its plane may keep its buffer: read the rectangles now and then too.
             if (memcmp(fbs, read_fbs, sizeof fbs) != 0 || t0 - read_at >= 8000) {
@@ -1228,10 +1290,10 @@ int luch_kms_main(int argc, char **argv) {
             drmModeFreePlane(p);
         }
         // A moving hardware cursor flips no plane, so it counts as a change too.
-        Cursor cur = cursor_plane ? read_cursor(card, &cpp) : (Cursor){0};
+        Cursor cur = cursor_plane && !drawn ? read_cursor(card, &cpp) : (Cursor){0};
         int changed = memcmp(&cur, &last_cur, sizeof cur) != 0 || memcmp(layers, last_layers, sizeof layers) != 0;
-        if (!count) unread_step(&unread, t0, 0, 0); // the screen is off: nothing failed to import
-        if (!count || !luch_kms_pace(&pace, t0, changed, force_idr)) continue;
+        if (!count && !drawn) unread_step(&unread, t0, 0, 0); // the screen is off: nothing failed to import
+        if (!drawn && (!count || !luch_kms_pace(&pace, t0, changed, force_idr))) continue;
         memcpy(last_layers, layers, sizeof layers); last_cur = cur;
         // The picture is the screen; with one plane, its buffer.
         int sw = screen_w, sh = screen_h, shown = 0;
@@ -1257,6 +1319,11 @@ int luch_kms_main(int argc, char **argv) {
             memcpy(&area[4 * shown], part, sizeof part);
             how[2 * shown] = opacity; how[2 * shown + 1] = mode;
             sources[shown++] = s;
+        }
+        if (drawn) {
+            static const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            memcpy(dst, whole, sizeof whole); memcpy(area, whole, sizeof whole); how[0] = 1.0f; how[1] = 0.0f;
+            sources[shown++] = drawn; sw = drawn->w; sh = drawn->h;
         }
         if (!shown) {
             if (unread_step(&unread, t0, 1, 0))
@@ -1332,11 +1399,13 @@ int luch_kms_main(int argc, char **argv) {
         av_frame_free(&f);
         int got = 0, r;
         while ((r = avcodec_receive_packet(c, pkt)) == 0) {
-            got = 1;
+            got = 1; s_bytes += pkt->size; if (pkt->size > big) big = pkt->size;
             if ((pkt->flags & AV_PKT_FLAG_KEY) && !strcmp(codec_name, "hevc_vaapi") && av_packet_make_writable(pkt) >= 0)
                 hevc_fix_pps(pkt->data, pkt->size);
             if (!bench) {
-                uint8_t h[13]; uint32_t len = pkt->size; uint64_t cap = (uint64_t)t0;
+                // A game's frame counts from when it was drawn: the wait before is the game's own drawing, not ours.
+                int64_t drawn_at = present ? game_ready(&game) : 0;
+                uint8_t h[13]; uint32_t len = pkt->size; uint64_t cap = (uint64_t)(drawn_at > t0 ? drawn_at : t0);
                 for (int i = 0; i < 4; i++) h[i] = len >> (24 - 8 * i);
                 h[4] = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
                 for (int i = 0; i < 8; i++) h[5 + i] = cap >> (56 - 8 * i);
@@ -1350,11 +1419,14 @@ int luch_kms_main(int argc, char **argv) {
         if (broke) die_encoder("%s", broke);
         int64_t t3 = mono_us();
         luch_kms_paced(&pace, t0, t3);
+        if (present) { game_frames++; int64_t ready = game_ready(&game); s_game += (t3 - (ready ? ready : present)) / 1e3; }
         frames++; s_grab += (t1 - t0) / 1e3; s_conv += (t2 - t1) / 1e3; s_enc += (t3 - t2) / 1e3;
         if (t3 - stat_t >= 1000000) {
-            fprintf(stderr, "luch-kms: %d fps | grab %.2f ms, convert %.2f ms, encode %.2f ms, total %.2f ms (src %dx%d)\n",
-                    frames, s_grab / frames, s_conv / frames, s_enc / frames, (s_grab + s_conv + s_enc) / frames, sw, sh);
-            frames = 0; s_grab = s_conv = s_enc = 0; stat_t = t3;
+            fprintf(stderr, "luch-kms: %d fps | grab %.2f ms, convert %.2f ms, encode %.2f ms, total %.2f ms (src %dx%d) | picture %.0f KB, most %d KB%s",
+                    frames, s_grab / frames, s_conv / frames, s_enc / frames, (s_grab + s_conv + s_enc) / frames, sw, sh,
+                    s_bytes / frames / 1e3, big / 1000, game_frames ? "" : "\n");
+            if (game_frames) fprintf(stderr, " | game: drawn to packet %.2f ms\n", s_game / game_frames);
+            frames = game_frames = big = 0; s_grab = s_conv = s_enc = s_game = s_bytes = 0; stat_t = t3;
         }
     }
     return 0;

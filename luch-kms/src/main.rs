@@ -186,7 +186,12 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
         };
         // One child per client and the loop goes on: two receivers can be shown to at once, and a session that is still
         // running (a phone left on) must not keep the next one waiting with a black picture.
-        if let Ok(mut child) = Command::new(&exe)
+        let mut grabber = Command::new(&exe);
+        if let Some(uid) = uid {
+            // Whose games may hand their frames over (game.h).
+            grabber.env("LUCH_KMS_GAMES", uid.to_string());
+        }
+        if let Ok(mut child) = grabber
             .args(args)
             .stdin(Stdio::from(OwnedFd::from(input)))
             .stdout(Stdio::from(OwnedFd::from(conn)))
