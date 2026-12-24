@@ -5868,6 +5868,117 @@ fn kms_options(pic: &Picture) -> String {
     opts
 }
 
+/// The version of the socket's talk luchd speaks: `--hello N` ends its options line, and a `luch-kms --serve` that
+/// knows it answers one line, `luch-kms <version> hello N`, before the stream. One that does not refuses the option
+/// and closes the connection: an older helper, left from before an update (a Steam Deck's Decky plugin).
+pub const KMS_HELLO: u32 = 1;
+/// How long a `luch-kms --serve` may take to answer the hello.
+const KMS_HELLO_WAIT: Duration = Duration::from_secs(3);
+/// How long a helper that answered may take to send its first bytes of picture.
+const KMS_FIRST_PICTURE: Duration = Duration::from_secs(10);
+
+/// The words for a `luch-kms --serve` older than this luchd.
+fn kms_older() -> String {
+    format!(
+        "the fast mode's helper on this computer (luch-kms --serve) is older than luchd {}: reinstall Luch to update \
+         it (on a Steam Deck: the Install Luch shortcut in Desktop Mode, Reinstall). The other modes work meanwhile",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The helper's answer to the hello, read within KMS_HELLO_WAIT: its words for the log, or why the fast mode cannot go.
+fn kms_hello(s: &mut std::os::unix::net::UnixStream) -> Result<String, String> {
+    s.set_read_timeout(Some(KMS_HELLO_WAIT))
+        .map_err(|e| format!("luch-kms socket: {e}"))?;
+    let line = read_line(s);
+    let _ = s.set_read_timeout(None);
+    hello_answer(line)
+}
+
+/// One line, byte by byte so nothing of the stream after it is taken; None on a timeout or error, Some("") on the end.
+fn read_line(s: &mut impl std::io::Read) -> Option<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < 512 {
+        match s.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) if b[0] == b'\n' => break,
+            Ok(_) => line.push(b[0]),
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// What a helper's answer to the hello means: None, no answer in time; "", it closed (an older helper refusing the
+/// option it does not know).
+fn hello_answer(line: Option<String>) -> Result<String, String> {
+    let Some(line) = line else {
+        return Err(format!(
+            "the fast mode's helper (luch-kms --serve) did not answer in {} s; {}",
+            KMS_HELLO_WAIT.as_secs(),
+            kms_older()
+        ));
+    };
+    let line = line.trim();
+    if let Some(why) = line.strip_prefix("luch-kms refused: ") {
+        return Err(format!(
+            "luch-kms --serve refused the options ({why}); {}",
+            kms_older()
+        ));
+    }
+    let mut w = line.split_whitespace();
+    match (
+        w.next(),
+        w.next(),
+        w.next(),
+        w.next().and_then(|n| n.parse::<u32>().ok()),
+    ) {
+        (Some("luch-kms"), Some(v), Some("hello"), Some(n)) if n >= KMS_HELLO => {
+            Ok(format!("luch-kms {v} on its socket"))
+        }
+        _ if line.is_empty() => Err(kms_older()),
+        _ => Err(format!(
+            "luch-kms --serve answered {line:?}; {}",
+            kms_older()
+        )),
+    }
+}
+
+/// The socket's stream, its first bytes waited for KMS_FIRST_PICTURE at most (the socket's read timeout), then for as
+/// long as the show goes.
+struct FirstWithin {
+    s: std::os::unix::net::UnixStream,
+    waiting: bool,
+}
+
+impl std::io::Read for FirstWithin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.s.read(buf) {
+            Ok(n) => {
+                if self.waiting && n > 0 {
+                    self.waiting = false;
+                    let _ = self.s.set_read_timeout(None);
+                }
+                Ok(n)
+            }
+            Err(e)
+                if self.waiting
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no picture from it in {} s", KMS_FIRST_PICTURE.as_secs()),
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// luch-kms' name for a codec.
 fn kms_codec(mime: &str) -> &'static str {
     match mime {
@@ -5893,23 +6004,34 @@ fn spawn_kms(
     use std::io::Write;
     let opts = kms_options(&pic);
     let codec = pic.codec;
-    let (kind, out, to): KmsIo =
-        match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
-            Some(mut s) => {
-                writeln!(s, "{opts}").map_err(|e| format!("luch-kms socket: {e}"))?;
-                let err = |e: std::io::Error| format!("luch-kms socket: {e}");
-                let (out, to) = (s.try_clone().map_err(err)?, s.try_clone().map_err(err)?);
-                (GrabberKind::Socket(s), Box::new(out), Box::new(to))
+    let (kind, out, to): KmsIo = match kms_socket()
+        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
+    {
+        Some(mut s) => {
+            writeln!(s, "{opts} --hello {KMS_HELLO}")
+                .map_err(|e| format!("luch-kms socket: {e}"))?;
+            let said = kms_hello(&mut s).inspect_err(|e| eprintln!("[luchd] fast mode: {e}"))?;
+            eprintln!("[luchd] fast mode: {said}");
+            let err = |e: std::io::Error| format!("luch-kms socket: {e}");
+            // The first picture is waited for a bounded time: a helper that took the options and sends nothing
+            // must end the start, not leave it waiting (the Steam Deck, 2026-12-24).
+            s.set_read_timeout(Some(KMS_FIRST_PICTURE)).map_err(err)?;
+            let out = FirstWithin {
+                s: s.try_clone().map_err(err)?,
+                waiting: true,
+            };
+            let to = s.try_clone().map_err(err)?;
+            (GrabberKind::Socket(s), Box::new(out), Box::new(to))
+        }
+        None => {
+            let exe = kms_exe();
+            if let Some(missing) = kms_missing() {
+                return Err(missing);
             }
-            None => {
-                let exe = kms_exe();
-                if let Some(missing) = kms_missing() {
-                    return Err(missing);
-                }
-                let args: Vec<&str> = opts.split(' ').collect();
-                kms_child(&exe, &args)?
-            }
-        };
+            let args: Vec<&str> = opts.split(' ').collect();
+            kms_child(&exe, &args)?
+        }
+    };
     let kick = Arc::new(KmsKick {
         idr,
         to: Mutex::new(to),
@@ -12050,6 +12172,65 @@ mod tests {
         v.extend_from_slice(&cap_us.to_be_bytes());
         v.extend_from_slice(data);
         v
+    }
+
+    /// The Steam Deck, 2026-12-24: the Decky plugin's luch-kms --serve was older than luchd and the start hung with no
+    /// word. The helper's answer to the hello says which it is, at once.
+    #[test]
+    fn an_older_kms_helper_is_told_apart_at_once() {
+        let ok = super::hello_answer(Some("luch-kms 0.8.2 hello 1".into()));
+        assert_eq!(ok.as_deref(), Ok("luch-kms 0.8.2 on its socket"));
+        // Older: it refuses the option it does not know and closes, or never answers.
+        for old in [
+            Some(String::new()),
+            None,
+            Some("luch-kms refused: --hello 1".into()),
+            Some("garbage".into()),
+        ] {
+            let e = super::hello_answer(old.clone()).unwrap_err();
+            assert!(
+                e.contains("older than luchd") && e.contains("Install Luch"),
+                "{old:?}: {e}"
+            );
+        }
+        // A real socket: a helper that closes after the line (an older one) and one that says nothing.
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(theirs);
+        assert!(super::kms_hello(&mut ours)
+            .unwrap_err()
+            .contains("older than luchd"));
+        let (mut ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let t = std::time::Instant::now();
+        assert!(super::kms_hello(&mut ours)
+            .unwrap_err()
+            .contains("did not answer"));
+        assert!(t.elapsed() < super::KMS_HELLO_WAIT + Duration::from_secs(2));
+    }
+
+    /// A helper that answered but sends no picture ends its stream with words, not an endless wait; once it sent, a
+    /// pause is no end.
+    #[test]
+    fn a_kms_socket_with_no_first_picture_ends() {
+        use std::io::{Read, Write};
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut r = super::FirstWithin {
+            s: ours,
+            waiting: true,
+        };
+        let mut b = [0u8; 4];
+        let e = r.read(&mut b).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(e.to_string().contains("no picture from it"), "{e}");
+        (&theirs).write_all(b"pict").unwrap();
+        assert_eq!(r.read(&mut b).unwrap(), 4);
+        assert!(!r.waiting);
+        assert_eq!(
+            r.s.read_timeout().unwrap(),
+            None,
+            "no limit once pictures come"
+        );
     }
 
     #[test]
