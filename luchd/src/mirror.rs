@@ -5922,13 +5922,26 @@ fn hello_answer(line: Option<String>) -> Result<String, String> {
     };
     let line = line.trim();
     if let Some(why) = line.strip_prefix("luch-kms refused: ") {
-        return Err(format!("luch-kms --serve refused the options ({why}); {}", kms_older()));
+        return Err(format!(
+            "luch-kms --serve refused the options ({why}); {}",
+            kms_older()
+        ));
     }
     let mut w = line.split_whitespace();
-    match (w.next(), w.next(), w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) {
-        (Some("luch-kms"), Some(v), Some("hello"), Some(n)) if n >= KMS_HELLO => Ok(format!("luch-kms {v} on its socket")),
+    match (
+        w.next(),
+        w.next(),
+        w.next(),
+        w.next().and_then(|n| n.parse::<u32>().ok()),
+    ) {
+        (Some("luch-kms"), Some(v), Some("hello"), Some(n)) if n >= KMS_HELLO => {
+            Ok(format!("luch-kms {v} on its socket"))
+        }
         _ if line.is_empty() => Err(kms_older()),
-        _ => Err(format!("luch-kms --serve answered {line:?}; {}", kms_older())),
+        _ => Err(format!(
+            "luch-kms --serve answered {line:?}; {}",
+            kms_older()
+        )),
     }
 }
 
@@ -5951,7 +5964,10 @@ impl std::io::Read for FirstWithin {
             }
             Err(e)
                 if self.waiting
-                    && matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
             {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -5988,32 +6004,34 @@ fn spawn_kms(
     use std::io::Write;
     let opts = kms_options(&pic);
     let codec = pic.codec;
-    let (kind, out, to): KmsIo =
-        match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
-            Some(mut s) => {
-                writeln!(s, "{opts} --hello {KMS_HELLO}").map_err(|e| format!("luch-kms socket: {e}"))?;
-                let said = kms_hello(&mut s).inspect_err(|e| eprintln!("[luchd] fast mode: {e}"))?;
-                eprintln!("[luchd] fast mode: {said}");
-                let err = |e: std::io::Error| format!("luch-kms socket: {e}");
-                // The first picture is waited for a bounded time: a helper that took the options and sends nothing
-                // must end the start, not leave it waiting (the Steam Deck, 2026-12-24).
-                s.set_read_timeout(Some(KMS_FIRST_PICTURE)).map_err(err)?;
-                let out = FirstWithin {
-                    s: s.try_clone().map_err(err)?,
-                    waiting: true,
-                };
-                let to = s.try_clone().map_err(err)?;
-                (GrabberKind::Socket(s), Box::new(out), Box::new(to))
+    let (kind, out, to): KmsIo = match kms_socket()
+        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
+    {
+        Some(mut s) => {
+            writeln!(s, "{opts} --hello {KMS_HELLO}")
+                .map_err(|e| format!("luch-kms socket: {e}"))?;
+            let said = kms_hello(&mut s).inspect_err(|e| eprintln!("[luchd] fast mode: {e}"))?;
+            eprintln!("[luchd] fast mode: {said}");
+            let err = |e: std::io::Error| format!("luch-kms socket: {e}");
+            // The first picture is waited for a bounded time: a helper that took the options and sends nothing
+            // must end the start, not leave it waiting (the Steam Deck, 2026-12-24).
+            s.set_read_timeout(Some(KMS_FIRST_PICTURE)).map_err(err)?;
+            let out = FirstWithin {
+                s: s.try_clone().map_err(err)?,
+                waiting: true,
+            };
+            let to = s.try_clone().map_err(err)?;
+            (GrabberKind::Socket(s), Box::new(out), Box::new(to))
+        }
+        None => {
+            let exe = kms_exe();
+            if let Some(missing) = kms_missing() {
+                return Err(missing);
             }
-            None => {
-                let exe = kms_exe();
-                if let Some(missing) = kms_missing() {
-                    return Err(missing);
-                }
-                let args: Vec<&str> = opts.split(' ').collect();
-                kms_child(&exe, &args)?
-            }
-        };
+            let args: Vec<&str> = opts.split(' ').collect();
+            kms_child(&exe, &args)?
+        }
+    };
     let kick = Arc::new(KmsKick {
         idr,
         to: Mutex::new(to),
@@ -12163,17 +12181,29 @@ mod tests {
         let ok = super::hello_answer(Some("luch-kms 0.8.2 hello 1".into()));
         assert_eq!(ok.as_deref(), Ok("luch-kms 0.8.2 on its socket"));
         // Older: it refuses the option it does not know and closes, or never answers.
-        for old in [Some(String::new()), None, Some("luch-kms refused: --hello 1".into()), Some("garbage".into())] {
+        for old in [
+            Some(String::new()),
+            None,
+            Some("luch-kms refused: --hello 1".into()),
+            Some("garbage".into()),
+        ] {
             let e = super::hello_answer(old.clone()).unwrap_err();
-            assert!(e.contains("older than luchd") && e.contains("Install Luch"), "{old:?}: {e}");
+            assert!(
+                e.contains("older than luchd") && e.contains("Install Luch"),
+                "{old:?}: {e}"
+            );
         }
         // A real socket: a helper that closes after the line (an older one) and one that says nothing.
         let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(theirs);
-        assert!(super::kms_hello(&mut ours).unwrap_err().contains("older than luchd"));
+        assert!(super::kms_hello(&mut ours)
+            .unwrap_err()
+            .contains("older than luchd"));
         let (mut ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let t = std::time::Instant::now();
-        assert!(super::kms_hello(&mut ours).unwrap_err().contains("did not answer"));
+        assert!(super::kms_hello(&mut ours)
+            .unwrap_err()
+            .contains("did not answer"));
         assert!(t.elapsed() < super::KMS_HELLO_WAIT + Duration::from_secs(2));
     }
 
@@ -12183,8 +12213,12 @@ mod tests {
     fn a_kms_socket_with_no_first_picture_ends() {
         use std::io::{Read, Write};
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let mut r = super::FirstWithin { s: ours, waiting: true };
+        ours.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut r = super::FirstWithin {
+            s: ours,
+            waiting: true,
+        };
         let mut b = [0u8; 4];
         let e = r.read(&mut b).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
@@ -12192,7 +12226,11 @@ mod tests {
         (&theirs).write_all(b"pict").unwrap();
         assert_eq!(r.read(&mut b).unwrap(), 4);
         assert!(!r.waiting);
-        assert_eq!(r.s.read_timeout().unwrap(), None, "no limit once pictures come");
+        assert_eq!(
+            r.s.read_timeout().unwrap(),
+            None,
+            "no limit once pictures come"
+        );
     }
 
     #[test]

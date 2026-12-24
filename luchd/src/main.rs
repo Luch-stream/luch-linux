@@ -11688,7 +11688,8 @@ mod tests {
             "one on there"
         );
         // AirPlay's words: the name, and a start under way is not "already playing" (the Deck, 2026-12-24).
-        let pairing = super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").expect("the first");
+        let pairing =
+            super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").expect("the first");
         assert!(
             matches!(super::starting_as(false, "airplay:mac", "playing to Mac", "Mac"), Err(zbus::fdo::Error::Failed(e)) if e.starts_with("a show to Mac is still starting")),
         );
@@ -11696,7 +11697,10 @@ mod tests {
             matches!(super::starting_as(true, "airplay:tv", "playing to TV", "TV"), Err(zbus::fdo::Error::Failed(e)) if e == "already playing to TV"),
         );
         drop(pairing);
-        assert!(super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").is_ok(), "a failed pairing leaves no start behind");
+        assert!(
+            super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").is_ok(),
+            "a failed pairing leaves no start behind"
+        );
         drop(first);
         assert!(
             super::starting(false, "cast:living-room").is_ok(),

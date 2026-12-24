@@ -405,7 +405,10 @@ mod tests {
         let args = options("--size 1280x720 --fps 60 --hello 1 --codec h264").unwrap();
         let (args, said) = super::hello(args);
         assert!(said);
-        assert_eq!(args, ["--size", "1280x720", "--fps", "60", "--codec", "h264"]);
+        assert_eq!(
+            args,
+            ["--size", "1280x720", "--fps", "60", "--codec", "h264"]
+        );
         let (_, said) = super::hello(options("--size 1280x720").unwrap());
         assert!(!said, "an older luchd says none");
         assert!(options("--hello soon").is_none());
@@ -441,7 +444,14 @@ mod tests {
         writeln!(s, "--size 1280x720 --hello 1").unwrap();
         let mut line = String::new();
         std::io::BufReader::new(&s).read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), format!("luch-kms {} hello {}", env!("CARGO_PKG_VERSION"), super::HELLO));
+        assert_eq!(
+            line.trim(),
+            format!(
+                "luch-kms {} hello {}",
+                env!("CARGO_PKG_VERSION"),
+                super::HELLO
+            )
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
