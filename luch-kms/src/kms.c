@@ -224,8 +224,27 @@ static EGLDisplay egl_init(const char *render) {
     if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL))
         DIE("EGL init failed on %s (EGL error 0x%x)", render ? render : "the default GPU", eglGetError());
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    // A high-priority context where the driver has one (EGL_IMG_context_priority; radeonsi, iris; root may ask): the
+    // convert is a short pass that would otherwise wait in the GPU's queue behind a game's frames (a Steam Deck in a
+    // game: 12 ms of 20 waiting). LUCH_KMS_PRIORITY=high|medium|low|none picks it, for measuring.
+    const char *exts = eglQueryString(d, EGL_EXTENSIONS);
+    const char *want = getenv("LUCH_KMS_PRIORITY");
+    if (!want || !*want) want = "high";
+    EGLint level = !strcmp(want, "low") ? 0x3103 : !strcmp(want, "medium") ? 0x3102 : 0x3101;
+    int prio = exts && strstr(exts, "EGL_IMG_context_priority") && strcmp(want, "none") != 0;
+    EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE, EGL_NONE, EGL_NONE };
+    if (prio) { ctx_attr[2] = 0x3100; ctx_attr[3] = level; } // EGL_CONTEXT_PRIORITY_LEVEL_IMG
     EGLContext ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT && prio) { // refused: an ordinary one
+        ctx_attr[2] = EGL_NONE;
+        ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+    }
+    if (ctx != EGL_NO_CONTEXT) {
+        EGLint got = 0x3102;
+        if (prio) eglQueryContext(d, ctx, 0x3100, &got);
+        fprintf(stderr, "luch-kms: GPU context priority %s\n",
+                !prio ? "default" : got == 0x3101 ? "high" : got == 0x3103 ? "low" : "medium");
+    }
     // The shaders are GLSL ES 3.00 with external images: a GPU whose driver has no OpenGL ES 3 (LUCH-B4: nouveau on
     // an older NVIDIA), or no config-less context, cannot convert the screen. Said with what the driver is.
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
@@ -999,6 +1018,19 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
             AVDictionary *o = NULL;
             av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
             av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+            // The driver's speed/quality level. Mesa's radeonsi takes 1 as its speed preset (a Steam Deck: 1080p
+            // in 4.8 ms, not 9.6); Intel's driver reads 1 as its best quality, so only radeonsi gets it by default.
+            // LUCH_KMS_QUALITY=N sets it on any driver, for measuring.
+            const char *q = getenv("LUCH_KMS_QUALITY");
+            if (q && *q) c->compression_level = atoi(q);
+            else {
+                AVVAAPIDeviceContext *va = (AVVAAPIDeviceContext *)((AVHWDeviceContext *)va_dev->data)->hwctx;
+                const char *vendor = vaQueryVendorString(va->display);
+                if (vendor && strstr(vendor, "Mesa") && strstr(vendor, "radeonsi")) {
+                    c->compression_level = 1;
+                    fprintf(stderr, "luch-kms: the encoder's speed preset (radeonsi)\n");
+                }
+            }
             if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
             r = avcodec_open2(c, codec, &o);
             av_dict_free(&o);
