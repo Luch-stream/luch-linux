@@ -289,7 +289,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresent
 static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
     Dev *d = dev_locked(KEY(dev));
     VkSwapchainCreateInfoKHR c = *ci;
-    int plain = fourcc_of(ci->imageFormat) && ci->imageArrayLayers == 1;
+    // An HDR game's picture (PQ, BT.2020) is not what luch-kms sends: the screen's is taken then.
+    int plain = fourcc_of(ci->imageFormat) && ci->imageArrayLayers == 1 && ci->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     if (d->able && plain) c.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkResult r = d->CreateSwapchainKHR(dev, &c, a, out);
     if (r != VK_SUCCESS && c.imageUsage != ci->imageUsage) { plain = 0; r = d->CreateSwapchainKHR(dev, ci, a, out); }
@@ -297,7 +298,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice dev, const VkS
     Swap *s = calloc(1, sizeof *s);
     s->h = *out; s->format = ci->imageFormat; s->w = ci->imageExtent.width; s->h_px = ci->imageExtent.height; s->n = MAX_IMAGES;
     s->readable = plain && d->GetSwapchainImagesKHR(dev, *out, &s->n, s->img) == VK_SUCCESS;
-    if (!s->readable) SAY("a swapchain of format %d is not captured", ci->imageFormat);
+    if (!s->readable) SAY("a swapchain of format %d, colour space %d, is not captured", ci->imageFormat, ci->imageColorSpace);
     pthread_mutex_lock(&lock); s->next = d->swaps; d->swaps = s; pthread_mutex_unlock(&lock);
     return r;
 }

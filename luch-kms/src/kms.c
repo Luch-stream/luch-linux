@@ -1403,7 +1403,9 @@ int luch_kms_main(int argc, char **argv) {
             if ((pkt->flags & AV_PKT_FLAG_KEY) && !strcmp(codec_name, "hevc_vaapi") && av_packet_make_writable(pkt) >= 0)
                 hevc_fix_pps(pkt->data, pkt->size);
             if (!bench) {
-                uint8_t h[13]; uint32_t len = pkt->size; uint64_t cap = (uint64_t)t0;
+                // A game's frame counts from when it was drawn: the wait before is the game's own drawing, not ours.
+                int64_t drawn_at = present ? game_ready(&game) : 0;
+                uint8_t h[13]; uint32_t len = pkt->size; uint64_t cap = (uint64_t)(drawn_at > t0 ? drawn_at : t0);
                 for (int i = 0; i < 4; i++) h[i] = len >> (24 - 8 * i);
                 h[4] = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
                 for (int i = 0; i < 8; i++) h[5 + i] = cap >> (56 - 8 * i);
