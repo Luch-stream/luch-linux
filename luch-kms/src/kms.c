@@ -404,8 +404,9 @@ static GLuint program(const char *frag, char *why, size_t n) {
 #define FRAG_TOP "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n"
 #define FRAG_HEAD "uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   /* Colours: tf[i] what layer i's pixels are (VKCAP_SDR 0, VKCAP_PQ 1, VKCAP_LINEAR 2), hdr what the    */ \
-                  /* stream is (0: BT.709 SDR, 1: BT.2020 PQ), peak the HDR picture's brightest in units of 203 cd/m².   */ \
-                  "uniform int tf[6]; uniform int cur_tf; uniform int hdr; uniform float peak;\n" \
+                  /* stream is (0: BT.709 SDR, 1: BT.2020 PQ), peak the HDR picture's brightest in units of 203 cd/m²,   */ \
+                  /* white an SDR app's white where gamescope drew it in PQ (the same units), 0 when the app draws HDR.    */ \
+                  "uniform int tf[6]; uniform int cur_tf; uniform int hdr; uniform float peak, white;\n" \
                   "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
@@ -423,6 +424,7 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "  if (f == 1) { vec3 p = pow(max(e, 0.0), vec3(1.0 / 78.84375));\n" \
                   "    l = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125)) * (10000.0 / 203.0); }\n" \
                   "  else l = f == 2 ? e * (80.0 / 203.0) : pow(max(e, 0.0), vec3(2.2));\n" \
+                  "  if (hdr == 0 && f == 1 && white > 0.0) return vec4(pow(clamp(TO709 * l / white, 0.0, 1.0), vec3(1.0 / 2.2)) * a, k.a);\n" \
                   "  if (hdr == 1) { vec3 p = pow(clamp(TO2020 * l * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n" \
                   "    e = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375)); }\n" \
                   "  else { float m = max(l.r, max(l.g, l.b)); if (m > 0.0) l *= (1.0 + m / (peak * peak)) / (1.0 + m);\n" \
@@ -1452,6 +1454,8 @@ int luch_kms_main(int argc, char **argv) {
         }
         float nits = drawn && game.nits ? game.nits : !drawn && screen_nits ? screen_nits : 1000;
         float peak = fmaxf(nits / 203.0f, 1.0f);
+        // An SDR app drawn in PQ (the pointer over it makes gamescope draw the whole screen itself) gets its own colours back.
+        float white = !drawn && app == 0 ? atomic_load(&sdr_white) / 203.0f : 0.0f;
 
         AVFrame *f = av_frame_alloc();
         Target *t = NULL;
@@ -1485,6 +1489,7 @@ int luch_kms_main(int argc, char **argv) {
                 glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR);
                 glUniform1i(glGetUniformLocation(progs[i], "hdr"), hdr);
                 glUniform1f(glGetUniformLocation(progs[i], "peak"), peak);
+                glUniform1f(glGetUniformLocation(progs[i], "white"), white);
                 glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
                 glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
             }

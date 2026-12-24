@@ -1,5 +1,5 @@
 // What gamescope has on the screen: the game alone, or something over it (Steam's menu, a notification, the performance
-// overlay). By gamescope's own rule: it draws those windows while their opacity is not 0, and names the focused app on
+// overlay, the pointer). By gamescope's own rule: it draws those windows while their opacity is not 0, and names the focused app on
 // its first X display's root window. A thread waits for the changes, so nothing is asked while nothing changes.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <dlfcn.h>
@@ -14,6 +14,8 @@
 static _Atomic uint32_t alone_app;
 /// Whether the focused app draws in HDR, -1 while no gamescope says.
 static _Atomic int app_hdr = -1;
+/// The brightness gamescope gives an SDR app's white on an HDR display, cd/m² (the "SDR content brightness" slider).
+static _Atomic uint32_t sdr_white = 203;
 
 #define XCB(X) X(connect) X(connection_has_error) X(disconnect) X(get_setup) X(setup_roots_iterator) X(intern_atom) \
     X(intern_atom_reply) X(get_property) X(get_property_reply) X(get_property_value) X(get_property_value_length) \
@@ -25,9 +27,9 @@ static struct {
 #undef X
 } x;
 
-enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_COUNT };
+enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_CURSOR, A_WHITE, A_COUNT };
 static const char *const ATOMS[A_COUNT] = { "GAMESCOPE_FOCUSED_APP_GFX", "STEAM_OVERLAY", "GAMESCOPE_EXTERNAL_OVERLAY", "_NET_WM_WINDOW_OPACITY",
-    "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK" };
+    "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK", "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK", "GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS" };
 
 static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint32_t otherwise) {
     xcb_get_property_reply_t *r = x.get_property_reply(c, k, NULL);
@@ -40,9 +42,14 @@ static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint3
 static uint32_t gamescope_look(xcb_connection_t *c, xcb_window_t root, const xcb_atom_t *a) {
     uint32_t focus = x_number(c, x.get_property(c, 0, root, a[A_FOCUS], XCB_ATOM_ANY, 0, 1), 0);
     atomic_store(&app_hdr, x_number(c, x.get_property(c, 0, root, a[A_HDR], XCB_ATOM_ANY, 0, 1), 0) != 0);
+    uint32_t bits = x_number(c, x.get_property(c, 0, root, a[A_WHITE], XCB_ATOM_ANY, 0, 1), 0); float white;
+    memcpy(&white, &bits, sizeof white);
+    atomic_store(&sdr_white, white >= 20 && white <= 2000 ? (uint32_t)(white + 0.5f) : 203);
+    // The pointer is gamescope's drawing, not the game's.
+    int over = x_number(c, x.get_property(c, 0, root, a[A_CURSOR], XCB_ATOM_ANY, 0, 1), 0) != 0;
     xcb_query_tree_reply_t *t = x.query_tree_reply(c, x.query_tree(c, root), NULL);
     if (!t) return 0;
-    int n = x.query_tree_children_length(t), over = 0;
+    int n = x.query_tree_children_length(t);
     const xcb_window_t *w = x.query_tree_children(t);
     struct Asked { xcb_get_property_cookie_t p[3]; xcb_get_window_attributes_cookie_t m; } *k = calloc(n + 1, sizeof *k);
     const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
