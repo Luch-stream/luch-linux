@@ -91,6 +91,9 @@ struct Picture {
     fps: u32,
     /// The portal's path: how it encodes (luch-kms encodes by itself).
     encoding: Encoding,
+    /// luch-kms's: whether the stream is HDR10, for a receiver that takes both; luch-kms then tells when the picture's
+    /// own colour becomes the other. None: SDR throughout, an HDR picture tone-mapped.
+    hdr: Option<bool>,
 }
 
 /// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
@@ -136,9 +139,21 @@ impl Pacer {
     }
 }
 
-/// What this computer's picture can be (luch_proto::color): SDR only, as neither the portal's nor luch-kms's capture
-/// takes HDR yet; the start says BT.709 and the encoders write it (enc.c, cpu_chain, luch-kms).
+/// What this computer's picture can be (luch_proto::color): SDR only from the portal, whose capture takes no HDR yet;
+/// the start says BT.709 and the encoders write it (enc.c, cpu_chain).
 const COLOR: luch_proto::color::Sender<'static> = luch_proto::color::SDR_ONLY;
+/// luch-kms's while the picture itself is HDR (a game that draws in it, an HDR screen): HDR10, in HEVC.
+const KMS_HDR: luch_proto::color::Sender<'static> = luch_proto::color::Sender {
+    hdr: &["pq"],
+    ten_bit: &[luch_proto::session::HEVC],
+};
+
+/// Whether the fast mode's picture in `codec` can go to the receiver of `welcome` in HDR10 when it is HDR.
+fn takes_hdr(welcome: &Value, codec: &str) -> bool {
+    luch_proto::color::choose(welcome, codec, &KMS_HDR)
+        .color
+        .is_hdr()
+}
 
 /// Where and what to mirror.
 pub struct Target {
@@ -814,11 +829,12 @@ async fn start_in(
     cmd: &mpsc::Sender<Cmd>,
     events: &mut broadcast::Receiver<Value>,
     full_range: bool,
+    colour: &luch_proto::color::Sender<'_>,
 ) -> Result<Value, String> {
     if let Some(video) = start.get_mut("video") {
         video["codec"] = json!(codec);
     }
-    luch_proto::color::put(start, welcome, &COLOR);
+    luch_proto::color::put(start, welcome, colour);
     // The VPU's YUV is full range (hantro.rs), as its SPS says.
     if full_range {
         if let Some(c) = start
@@ -5865,6 +5881,9 @@ fn kms_options(pic: &Picture) -> String {
     if pic.encoding != Encoding::Va {
         opts += " --encode cpu";
     }
+    if let Some(hdr) = pic.hdr {
+        opts += if hdr { " --colour pq" } else { " --colour sdr" };
+    }
     opts
 }
 
@@ -6004,13 +6023,24 @@ fn spawn_kms(
     use std::io::Write;
     let opts = kms_options(&pic);
     let codec = pic.codec;
-    let (kind, out, to): KmsIo = match kms_socket()
-        .and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
-    {
+    let connect = || kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok());
+    let (kind, out, to): KmsIo = match connect() {
         Some(mut s) => {
-            writeln!(s, "{opts} --hello {KMS_HELLO}")
-                .map_err(|e| format!("luch-kms socket: {e}"))?;
-            let said = kms_hello(&mut s).inspect_err(|e| eprintln!("[luchd] fast mode: {e}"))?;
+            let ask = |s: &mut std::os::unix::net::UnixStream, opts: &str| {
+                writeln!(s, "{opts} --hello {KMS_HELLO}")
+                    .map_err(|e| format!("luch-kms socket: {e}"))?;
+                kms_hello(s)
+            };
+            let mut answer = ask(&mut s, &opts);
+            if let (Err(e), Some(false)) = (&answer, pic.hdr) {
+                // A helper from before HDR refuses the option: SDR as it always sent.
+                eprintln!("[luchd] fast mode without HDR: {e}");
+                if let Some(again) = connect() {
+                    s = again;
+                    answer = ask(&mut s, &kms_options(&Picture { hdr: None, ..pic }));
+                }
+            }
+            let said = answer.inspect_err(|e| eprintln!("[luchd] fast mode: {e}"))?;
             eprintln!("[luchd] fast mode: {said}");
             let err = |e: std::io::Error| format!("luch-kms socket: {e}");
             // The first picture is waited for a bounded time: a helper that took the options and sends nothing
@@ -6858,6 +6888,8 @@ pub async fn run(
     let mut same_start = false;
     // When luch-kms was last started again after a crash mid-show (kms_gone).
     let mut kms_again: Option<std::time::Instant> = None;
+    // The fast mode's picture is HDR now, and the encoder refused it (SDR then, tone-mapped).
+    let (mut hdr_now, mut no_hdr) = (false, false);
     // The show's size at the screen's new shape, after it turned (stream_turned).
     let mut reshaped: Option<Size> = None;
     let why = 'show: loop {
@@ -6869,6 +6901,13 @@ pub async fn run(
             Ok::<_, End>(Some(loop {
                 let rung = climb.rung();
                 let (codec, encoding) = (rung.codec, ways.encoding(rung));
+                let hdr = (t.kms
+                    && !no_hdr
+                    && encoding == Encoding::Va
+                    && group.is_none()
+                    && t.sink.is_none()
+                    && takes_hdr(&t.welcome, codec))
+                .then_some(hdr_now);
                 // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
                 let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung), shared));
                 let size = {
@@ -6927,7 +6966,7 @@ pub async fn run(
                         }
                         // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
                         let ready = tokio::select! {
-                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events, encoding == Encoding::Gst(crate::hantro::ELEMENT)) => r?,
+                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events, encoding == Encoding::Gst(crate::hantro::ELEMENT), if hdr == Some(true) { &KMS_HDR } else { &COLOR }) => r?,
                             () = stopped(&mut ctl) => {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                                 return Ok(None);
@@ -7056,6 +7095,7 @@ pub async fn run(
                         .or(t.cast.as_ref().map(|c| c.fps))
                         .unwrap_or(FPS),
                     encoding,
+                    hdr,
                 };
                 luch_proto::crash::set_tag("codec", codec);
                 luch_proto::crash::set_tag(
@@ -7143,7 +7183,10 @@ pub async fn run(
                                     // first keyframe: the rung's, as a refusal (the GPU may still be recovering).
                                     let again = kms_again.is_some_and(|t| t.elapsed() < KMS_AGAIN_WITHIN)
                                         && crate::ladder::kms_crashed(&why);
-                                    if crate::ladder::kms_refused(&why) || again {
+                                    if crate::ladder::kms_refused(&why)
+                                        || again
+                                        || crate::ladder::kms_colour(&why).is_some()
+                                    {
                                         break Some(why);
                                     }
                                     let _ = p.set_state(gst::State::Null);
@@ -7202,6 +7245,18 @@ pub async fn run(
                     },
                 };
                 let name = ways.name(rung);
+                // The same rung again in the picture's own colour, or in SDR when the encoder takes no HDR.
+                let colour = crate::ladder::kms_colour(&refused);
+                if colour.is_some() || (hdr == Some(true) && crate::ladder::kms_refused(&refused)) {
+                    no_hdr |= colour.is_none();
+                    hdr_now = colour == Some(true);
+                    let why = if no_hdr { refused.as_str() } else { colour_words(hdr_now) };
+                    eprintln!(
+                        "{}",
+                        crate::ladder::again_line(codec, (size.width, size.height), why)
+                    );
+                    continue;
+                }
                 match climb.refused(&name, &refused) {
                     Step::Next(_) => {
                         let next = climb.rung();
@@ -7513,6 +7568,8 @@ pub async fn run(
         let mut crashed: Option<String> = None;
         // The screen turned into the other shape: the show starts again at it (turn_restarts).
         let mut turned: Option<Size> = None;
+        // The fast mode's picture became HDR, or SDR again: the show starts again in it (ladder::kms_colour).
+        let mut recoloured: Option<bool> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
         // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
         let (mut last_frames, mut last_bytes, mut last_lat) = (
@@ -7932,6 +7989,10 @@ pub async fn run(
                             broke = Some(why);
                             break Ok("its encoder broke");
                         }
+                        KmsGone::Colour(hdr) => {
+                            recoloured = Some(hdr);
+                            break Ok("the picture's colour changed");
+                        }
                         KmsGone::Again => {
                             crashed = Some(why);
                             break Ok("luch-kms crashed");
@@ -8149,6 +8210,15 @@ pub async fn run(
                 crate::ladder::again_line(codec, (next.width, next.height), "the screen turned")
             );
             reshaped = Some(next);
+            continue 'show;
+        }
+        if let Some(hdr) = recoloured {
+            // The same rung in the picture's own colour: a new start, which names it (PROTOCOL.md 4, `video.color`).
+            hdr_now = hdr;
+            eprintln!(
+                "{}",
+                crate::ladder::again_line(codec, (size.width, size.height), colour_words(hdr))
+            );
             continue 'show;
         }
         if let Some(e) = crashed {
@@ -8432,9 +8502,19 @@ impl Restarts {
     }
 }
 
+fn colour_words(hdr: bool) -> &'static str {
+    if hdr {
+        "the picture is HDR now"
+    } else {
+        "the picture is SDR now"
+    }
+}
+
 /// What a show does when luch-kms ended in its middle (`why`, mirror::Grabber).
 #[derive(Debug, PartialEq)]
 enum KmsGone {
+    /// The picture became HDR (true) or SDR again: a new start in it.
+    Colour(bool),
     /// It crashed (ladder::kms_crashed): a new luch-kms at the same rung, in the same start.
     Again,
     /// Its encoder broke, or it crashed again soon after it was started again: the next rung (ladder.rs).
@@ -8454,6 +8534,9 @@ fn kms_gone(
     last_again: &mut Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> KmsGone {
+    if let Some(hdr) = crate::ladder::kms_colour(why) {
+        return KmsGone::Colour(hdr);
+    }
     if crate::ladder::kms_refused(why) {
         return KmsGone::Broke;
     }
@@ -8569,6 +8652,7 @@ mod tests {
             steady: false,
             fps: 30,
             encoding: Encoding::Gst("x264enc"),
+            hdr: None,
         };
         let k = black_keyframe(pic).unwrap();
         assert!(
@@ -9714,6 +9798,7 @@ mod tests {
                     steady: false,
                     fps: FPS,
                     encoding: Encoding::Va,
+                    hdr: None,
                 },
             )
             .unwrap();
@@ -9919,6 +10004,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
+                hdr: None,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -10004,6 +10090,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
+                hdr: None,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -11035,6 +11122,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
+                hdr: None,
             },
             false,
             Start::started(&Start::new().0).0,
@@ -11642,13 +11730,31 @@ mod tests {
         });
         let hdr_tv = json!({"hw": {"display": {"hdr": ["hdr10", "hlg"]},
             "video": {AV1: {"10bit": true}, AVC: {"10bit": true}}}});
-        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events, false)
-            .await
-            .unwrap();
+        let first = start_in(
+            "TV",
+            AV1,
+            &hdr_tv,
+            &mut start,
+            &cmd,
+            &mut events,
+            false,
+            &super::COLOR,
+        )
+        .await
+        .unwrap();
         assert_eq!(port_of(&first, "video_port"), Some(1000));
-        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events, false)
-            .await
-            .unwrap();
+        let next = start_in(
+            "TV",
+            AVC,
+            &hdr_tv,
+            &mut start,
+            &cmd,
+            &mut events,
+            false,
+            &super::COLOR,
+        )
+        .await
+        .unwrap();
         assert_eq!(port_of(&next, "video_port"), Some(2000));
         assert_eq!(port_of(&next, "audio_port"), Some(2001));
         assert_eq!(start["video"]["codec"], AVC);
@@ -11715,6 +11821,7 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding: Encoding::Gst(crate::hantro::ELEMENT),
+            hdr: None,
         };
         let chain = vpu_encoder(pic);
         assert!(chain.contains("luchhantroh264enc name=venc width=1280 height=720 bitrate=4000"));
@@ -11776,6 +11883,7 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding,
+            hdr: None,
         };
         let gpu = kms_options(&pic(AV1, Encoding::Va));
         assert!(gpu.contains("--codec av1"), "{gpu}");
@@ -11788,6 +11896,35 @@ mod tests {
             cpu.contains("--codec h264") && cpu.ends_with("--encode cpu"),
             "{cpu}"
         );
+    }
+
+    /// luch-kms hears of the colour only where the receiver takes HDR10 too, and its last words start the show again.
+    #[test]
+    fn an_hdr_picture_goes_as_it_is_where_the_receiver_takes_it() {
+        use luch_proto::session::{AVC, HEVC};
+        let tv = json!({"hw": {"display": {"hdr": ["hdr10"]}, "video": {HEVC: {"10bit": true}, AVC: {}}}});
+        assert!(takes_hdr(&tv, HEVC));
+        assert!(!takes_hdr(&tv, AVC), "HDR goes in HEVC only");
+        let sdr = json!({"hw": {"display": {"hdr": []}, "video": {HEVC: {"10bit": true}}}});
+        assert!(!takes_hdr(&sdr, HEVC));
+        assert!(!takes_hdr(&Value::Null, HEVC), "a sink, a browser");
+        let mut start = json!({"video": {"codec": HEVC}});
+        luch_proto::color::put(&mut start, &tv, &KMS_HDR);
+        assert_eq!(start["video"]["color"], luch_proto::color::PQ.json());
+        let words = "luch-kms: the colour is now pq";
+        assert_eq!(
+            kms_gone(words, false, &mut None, std::time::Instant::now()),
+            KmsGone::Colour(true)
+        );
+        assert_eq!(
+            crate::ladder::kms_colour("luch-kms: the colour is now sdr"),
+            Some(false)
+        );
+        assert_eq!(
+            crate::ladder::kms_colour("luch-kms: encoder refused: x"),
+            None
+        );
+        assert!(!crate::ladder::kms_refused(words));
     }
 
     /// A sink whose mode is at 30 a second gets 30 pictures a second from both captures, a still screen included;
@@ -11805,6 +11942,7 @@ mod tests {
             steady,
             fps,
             encoding: Encoding::Va,
+            hdr: None,
         };
         let kms = kms_options(&pic(true, 30));
         assert!(kms.starts_with("--size 1920x1080 --fps 30 "), "{kms}");
@@ -11856,6 +11994,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
+                hdr: None,
             },
             false,
             Start::started(&Start::new().0).0,
