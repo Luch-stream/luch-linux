@@ -66,6 +66,7 @@ fn options(line: &str) -> Option<Vec<String>> {
             "--codec" => ["h264", "hevc", "av1"].contains(&v),
             // H.264 on the CPU at once: luchd's last rung, after the GPU's encoders refused.
             "--encode" => ["va", "cpu"].contains(&v),
+            "--colour" => ["sdr", "pq"].contains(&v),
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
             // A client's line only (`--serve`): the talk it speaks, answered before the stream (hello()).
             "--hello" => v.parse::<u32>().is_ok(),
@@ -209,11 +210,13 @@ const USAGE: &str = "\
 luch-kms: the screen straight from KMS, encoded on the GPU or CPU, for luchd (it starts it; nothing to run by hand)
 
 usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--encode va|cpu]
-                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--bench]
+                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--colour sdr|pq] [--bench]
                                     packets on stdout, `k` on stdin for a key frame, EOF quits;
                                     --bench: no packets, timing on stderr;
                                     an encoder that refuses exits with status 3,
-                                    its last words starting \"encoder refused: \"
+                                    its last words starting \"encoder refused: \";
+                                    --colour: the receiver takes HDR10 too, and luch-kms exits with status 4 when
+                                    the picture's own colour is the other (\"the colour is now pq\")
        luch-kms --serve SOCKET [--uid N]
                                     the same for a sandboxed luchd, one client a connection (as root)
        luch-kms --version | --help";
@@ -299,6 +302,10 @@ mod tests {
     use super::{command, listen, options, own, privileged_environment, Run, USAGE};
     use std::ffi::OsString;
 
+    /// `listen` sets the whole process's file mode mask for a moment: a folder another test makes just then would be
+    /// closed to it.
+    static MASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
@@ -364,6 +371,7 @@ mod tests {
 
     #[test]
     fn the_serving_socket_is_made_through_no_link() {
+        let _mask = MASK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixStream;
         let root = std::env::temp_dir().join(format!("luch-kms-serve-{}", std::process::id()));
@@ -423,6 +431,7 @@ mod tests {
     /// The serving socket's answer to a hello: one line before the stream; to a line it refuses, why.
     #[test]
     fn the_socket_answers_a_hello_before_the_stream() {
+        let _mask = MASK.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, Write};
         use std::os::unix::net::UnixStream;
         let root = std::env::temp_dir().join(format!("luch-kms-hello-{}", std::process::id()));
@@ -869,6 +878,7 @@ mod tests {
             n: usize,
         );
         fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_gamescope_sdr(rgb: *const f64, screen: *mut f64, back: *mut f64);
         fn luch_kms_firmware_fb(driver: *const std::ffi::c_char) -> std::ffi::c_int;
         fn luch_kms_encoder_refusal_as(
             render: *const std::ffi::c_char,
@@ -1133,5 +1143,21 @@ mod tests {
         assert_eq!(get("MESA_SHADER_CACHE_DISABLE"), Some("true"));
         assert_eq!(get("PATH"), None);
         assert_eq!(get("__GL_SHADER_DISK_CACHE_PATH"), None);
+    }
+
+    /// An SDR game under the pointer on an HDR display: gamescope's white is the display's own, cold; undone, the game's.
+    #[test]
+    fn gamescopes_colours_for_an_hdr_display_are_undone() {
+        for rgb in [[1.0, 1.0, 1.0], [0.2, 0.2, 0.2], [0.8, 0.46, 0.27]] {
+            let (mut screen, mut back) = ([0.0; 3], [0.0; 3]);
+            // SAFETY: three doubles each.
+            unsafe { luch_kms_gamescope_sdr(rgb.as_ptr(), screen.as_mut_ptr(), back.as_mut_ptr()) };
+            if rgb[0] == 1.0 {
+                assert!(screen[0] < 0.8 && screen[2] > 1.3, "{screen:?}");
+            }
+            for (a, b) in rgb.iter().zip(back) {
+                assert!((a - b).abs() < 1e-9, "{rgb:?} came back {back:?}");
+            }
+        }
     }
 }

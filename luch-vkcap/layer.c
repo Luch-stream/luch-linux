@@ -34,7 +34,7 @@ typedef struct Inst { void *key; VkInstance h; PFN_vkGetInstanceProcAddr gipa; s
     X(CreateSemaphore) X(DestroySemaphore) X(GetSemaphoreFdKHR) X(CreateFence) X(DestroyFence) X(ResetFences) \
     X(GetFenceStatus) X(WaitForFences) X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) \
     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) X(CmdCopyImage) \
-    X(GetImageDrmFormatModifierPropertiesEXT)
+    X(GetImageDrmFormatModifierPropertiesEXT) X(SetHdrMetadataEXT)
 
 typedef struct {
     VkImage img; VkDeviceMemory mem; int fd;
@@ -43,7 +43,7 @@ typedef struct {
 } Buf;
 
 typedef struct Swap {
-    VkSwapchainKHR h; VkFormat format; uint32_t w, h_px; int readable;
+    VkSwapchainKHR h; VkFormat format; uint32_t w, h_px, nits; int readable, colour;
     uint32_t n; VkImage img[MAX_IMAGES]; VkSemaphore present[MAX_IMAGES];
     Buf buf[VKCAP_BUFFERS]; int have, broken; uint32_t family; uint64_t gen, modifier; uint32_t offset[VKCAP_BUFFERS], pitch[VKCAP_BUFFERS];
     struct Swap *next;
@@ -79,7 +79,8 @@ static int connected(void) {
     if (t - tried_at < 1000000000LL) return 0;
     tried_at = t;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "luch-vkcap-%u", (unsigned)getuid());
+    const char *name = getenv("LUCH_VKCAP_SOCKET"); // for a test beside a show
+    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "%s-%u", name ? name : "luch-vkcap", (unsigned)getuid());
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (s < 0) return 0;
     if (connect(s, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + 1 + n) != 0) { close(s); return 0; }
@@ -125,8 +126,17 @@ static uint32_t fourcc_of(VkFormat f) {
     case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return DRM_FORMAT_XBGR8888;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DRM_FORMAT_XBGR2101010;
     case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return DRM_FORMAT_XRGB2101010;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return DRM_FORMAT_XBGR16161616F;
     default: return 0;
     }
+}
+
+/// VKCAP_SDR, VKCAP_PQ, VKCAP_LINEAR, or -1 for a colour space luch-kms does not read.
+static int colour_of(VkColorSpaceKHR c, VkFormat f) {
+    if (c == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) return f == VK_FORMAT_R16G16B16A16_SFLOAT ? VKCAP_LINEAR : -1;
+    if (f == VK_FORMAT_R16G16B16A16_SFLOAT) return -1;
+    if (c == VK_COLOR_SPACE_HDR10_ST2084_EXT) return f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? VKCAP_PQ : -1;
+    return c == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? VKCAP_SDR : -1;
 }
 
 /// AMD's compressed layouts, which its video encoder cannot read (AMD_FMT_MOD's DCC bit).
@@ -204,7 +214,7 @@ static int make_bufs(Dev *d, Swap *s, uint32_t family) {
     VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
     for (uint32_t i = 0; i < s->n; i++) if (d->CreateSemaphore(d->h, &si, NULL, &s->present[i])) return -1;
     s->family = family; s->gen = ((uint64_t)getpid() << 32) | ++gens; s->have = 1;
-    SAY("%ux%u, format %d, modifier 0x%llx", s->w, s->h_px, s->format, (unsigned long long)s->modifier);
+    SAY("%ux%u, format %d, %s, modifier 0x%llx", s->w, s->h_px, s->format, s->colour == VKCAP_SDR ? "SDR" : "HDR", (unsigned long long)s->modifier);
     return 0;
 }
 
@@ -221,7 +231,7 @@ static VkSemaphore capture(Dev *d, Swap *s, VkQueue q, const VkPresentInfoKHR *p
     hear(s);
     if (sock < 0) return 0;
     if (told != s) {
-        VkcapMsg m = { .type = VKCAP_BUFS, .w = s->w, .h = s->h_px, .fourcc = fourcc_of(s->format), .count = VKCAP_BUFFERS, .modifier = s->modifier, .gen = s->gen };
+        VkcapMsg m = { .type = VKCAP_BUFS, .w = s->w, .h = s->h_px, .fourcc = fourcc_of(s->format), .count = VKCAP_BUFFERS, .modifier = s->modifier, .gen = s->gen, .colour = s->colour };
         const char *app = getenv("SteamAppId");
         m.app = app ? strtoul(app, NULL, 10) : 0;
         int fds[VKCAP_BUFFERS];
@@ -265,7 +275,7 @@ static VkSemaphore capture(Dev *d, Swap *s, VkQueue q, const VkPresentInfoKHR *p
     int fd = -1;
     VkSemaphoreGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, b->done, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT };
     if (d->GetSemaphoreFdKHR(d->h, &gi, &fd) == VK_SUCCESS) {
-        VkcapMsg m = { .type = VKCAP_FRAME, .index = at, .gen = s->gen, .present_ns = t };
+        VkcapMsg m = { .type = VKCAP_FRAME, .index = at, .gen = s->gen, .nits = s->nits, .present_ns = t };
         if (say(&m, &fd, fd >= 0) == 0) b->taken = 1; // -1: signalled already
         if (fd >= 0) close(fd);
     }
@@ -289,14 +299,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresent
 static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
     Dev *d = dev_locked(KEY(dev));
     VkSwapchainCreateInfoKHR c = *ci;
-    // An HDR game's picture (PQ, BT.2020) is not what luch-kms sends: the screen's is taken then.
-    int plain = fourcc_of(ci->imageFormat) && ci->imageArrayLayers == 1 && ci->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    int colour = colour_of(ci->imageColorSpace, ci->imageFormat);
+    int plain = fourcc_of(ci->imageFormat) && ci->imageArrayLayers == 1 && colour >= 0;
     if (d->able && plain) c.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkResult r = d->CreateSwapchainKHR(dev, &c, a, out);
     if (r != VK_SUCCESS && c.imageUsage != ci->imageUsage) { plain = 0; r = d->CreateSwapchainKHR(dev, ci, a, out); }
     if (r != VK_SUCCESS || !d->able) return r;
     Swap *s = calloc(1, sizeof *s);
-    s->h = *out; s->format = ci->imageFormat; s->w = ci->imageExtent.width; s->h_px = ci->imageExtent.height; s->n = MAX_IMAGES;
+    s->h = *out; s->format = ci->imageFormat; s->colour = colour; s->w = ci->imageExtent.width; s->h_px = ci->imageExtent.height; s->n = MAX_IMAGES;
     s->readable = plain && d->GetSwapchainImagesKHR(dev, *out, &s->n, s->img) == VK_SUCCESS;
     if (!s->readable) SAY("a swapchain of format %d, colour space %d, is not captured", ci->imageFormat, ci->imageColorSpace);
     pthread_mutex_lock(&lock); s->next = d->swaps; d->swaps = s; pthread_mutex_unlock(&lock);
@@ -311,6 +321,17 @@ static VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice dev, VkSwapchainK
     }
     pthread_mutex_unlock(&lock);
     d->DestroySwapchainKHR(dev, h, a);
+}
+
+static VKAPI_ATTR void VKAPI_CALL SetHdrMetadataEXT(VkDevice dev, uint32_t n, const VkSwapchainKHR *h, const VkHdrMetadataEXT *m) {
+    pthread_mutex_lock(&lock);
+    Dev *d = dev_of(KEY(dev));
+    for (uint32_t i = 0; i < n; i++) for (Swap *s = d->swaps; s; s = s->next) if (s->h == h[i]) {
+        float most = m[i].maxContentLightLevel > 0 ? m[i].maxContentLightLevel : m[i].maxLuminance;
+        s->nits = most > 0 && most <= 10000 ? (uint32_t)most : 0;
+    }
+    pthread_mutex_unlock(&lock);
+    d->SetHdrMetadataEXT(dev, n, h, m);
 }
 
 static void keep_queue(Dev *d, VkQueue q, uint32_t family) {
@@ -416,7 +437,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_instance_proc(VkInstance h, 
 
 static PFN_vkVoidFunction ours(const char *name, int device_only) {
 #define F(n) if (!strcmp(name, "vk" #n)) return (PFN_vkVoidFunction)n;
-    F(DestroyDevice) F(GetDeviceQueue) F(GetDeviceQueue2) F(CreateSwapchainKHR) F(DestroySwapchainKHR) F(QueuePresentKHR)
+    F(DestroyDevice) F(GetDeviceQueue) F(GetDeviceQueue2) F(CreateSwapchainKHR) F(DestroySwapchainKHR) F(QueuePresentKHR) F(SetHdrMetadataEXT)
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)get_device_proc;
     if (device_only) return NULL;
     F(CreateInstance) F(DestroyInstance) F(CreateDevice)

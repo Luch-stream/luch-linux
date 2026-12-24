@@ -26,6 +26,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/nvenc.h");
     println!("cargo:rerun-if-changed=src/cards.h");
     println!("cargo:rerun-if-changed=src/game.h");
+    println!("cargo:rerun-if-changed=src/efc.h");
     println!("cargo:rerun-if-changed=src/gamescope.h");
+    println!("cargo:rerun-if-changed=src/gamescope_colour.h");
     println!("cargo:rerun-if-changed=../luch-vkcap/vkcap.h");
 }

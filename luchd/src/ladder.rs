@@ -359,6 +359,17 @@ pub fn kms_refused(why: &str) -> bool {
         || why.contains(&format!("it exited with status {KMS_REFUSED_STATUS},"))
 }
 
+/// luch-kms's last words when the picture's own colour became the other one the receiver takes (kms.c, COLOUR_NOW):
+/// Some(true) for HDR10, Some(false) for SDR.
+pub fn kms_colour(why: &str) -> Option<bool> {
+    let (_, now) = why.split_once("luch-kms: the colour is now ")?;
+    match now {
+        "pq" => Some(true),
+        "sdr" => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether luch-kms crashed (`why`: how its stream ended, mirror::Grabber): killed by a signal of its own fault, as
 /// Mesa aborts it when the GPU resets under it ("amdgpu: The CS has cancelled because the context is lost", then
 /// SIGABRT: LUCH-4C). A new luch-kms opens a new GPU context, so the show may go on; a SIGTERM or SIGKILL is someone
