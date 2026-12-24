@@ -487,6 +487,7 @@ typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; in
 /// and a plane's buffers stay imported when the planes under it come and go.
 typedef struct { Source s[8]; int next; } Cache;
 
+#include "efc.h"
 #include "game.h"
 static Cache plane_cache[MAX_PLANES], cursor_cache;
 
@@ -1017,6 +1018,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
         if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
     }
     int missing = 0;
+    if (!failed) efc_init(((AVVAAPIDeviceContext *)((AVHWDeviceContext *)va_dev->data)->hwctx)->display, 0);
     if (!failed) {
         const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
         if (!codec) {
@@ -1230,6 +1232,7 @@ int luch_kms_main(int argc, char **argv) {
     // LUCH_ENCODER=fail-after:N: the encoder breaks after N pictures, for a test of luchd's ladder mid-show.
     const char *fail_env = getenv("LUCH_ENCODER");
     long fail_after = fail_env && !strncmp(fail_env, "fail-after:", 11) ? atol(fail_env + 11) : 0;
+    long direct = 0;
     double s_grab = 0, s_conv = 0, s_enc = 0, s_game = 0, s_bytes = 0;
     int game_frames = 0, big = 0, game_was = 0;
     int64_t stat_t = mono_us();
@@ -1261,11 +1264,14 @@ int luch_kms_main(int argc, char **argv) {
             if (memchr(cmd, 'k', n)) force_idr = 1;
         }
         int64_t t0 = mono_us(), present = 0;
+        VASurfaceID as_is = VA_INVALID_ID;
         game_hear(&game, egl, t0);
         Source *drawn = NULL; // the game's own picture, ahead of the screen
         if (game_live(&game, t0)) {
             if (!luch_kms_pace(&pace, t0, game.next >= 0, force_idr)) continue;
-            drawn = game_take(&game, egl, &present);
+            // The encoder converts it itself where it can, without our shader: not turned, nothing over it, its size.
+            if (!software && !efc.refused && game_surface(&game, W, H) != VA_INVALID_ID) as_is = game_surface(&game, W, H);
+            drawn = game_take(&game, as_is == VA_INVALID_ID ? egl : EGL_NO_DISPLAY, &present);
         }
         if (!!drawn != game_was) {
             game_was = !!drawn;
@@ -1342,55 +1348,60 @@ int luch_kms_main(int argc, char **argv) {
         Source *cs = cur.fb ? source_for(&cursor_cache, egl, card, cur.fb, &cw, &ch) : NULL;
 
         AVFrame *f = av_frame_alloc();
-        Target *t;
+        Target *t = NULL;
         if (software) {
             f->format = AV_PIX_FMT_YUV420P; f->width = W; f->height = H;
             ck(av_frame_get_buffer(f, 0), "software frame");
             t = software_target(egl, W, H);
         } else {
             ck_encoder(av_hwframe_get_buffer(pool, f, 0), "surface");
-            t = target_for(egl, f, W, H);
+            if (as_is == VA_INVALID_ID) t = target_for(egl, f, W, H);
         }
         int64_t t1 = mono_us();
 
-        for (int i = 0; i < shown; i++) {
-            glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
+        if (as_is != VA_INVALID_ID) {
+            game_wait(&game); // the encoder has no way to wait for the game's drawing on the GPU
+            efc.src = as_is; direct++;
+        } else {
+            for (int i = 0; i < shown; i++) {
+                glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
+            }
+            if (cs) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
+            // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
+            float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
+            for (int i = 0; i < 2; i++) {
+                glUseProgram(progs[i]);
+                glUniform1i(glGetUniformLocation(progs[i], "layers"), shown);
+                glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), shown, dst);
+                glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
+                glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
+                glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
+                glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
+            }
+            // Scale the source into the encoded frame. LUCH_ASPECT: "fit" (default) keeps the aspect ratio and adds black bars
+            // (a 21:9 screen on a 16:9 receiver); "fill" keeps it and crops the overflow; "stretch" fills the frame, distorted.
+            // Even offsets and sizes keep the chroma plane aligned. A picture on its side is as wide as the buffer is tall.
+            int side = !drawn && (turns & 1), pw = side ? sh : sw, ph = side ? sw : sh; // a game's own picture is upright
+            float fit = scale_mode == SCALE_FILL ? fmaxf((float)W / pw, (float)H / ph) : fminf((float)W / pw, (float)H / ph);
+            int dw = scale_mode == SCALE_STRETCH ? W : (int)(pw * fit + 0.5f) & ~1;
+            int dh = scale_mode == SCALE_STRETCH ? H : (int)(ph * fit + 0.5f) & ~1;
+            if (scale_mode == SCALE_FIT) { if (dw > W) dw = W; if (dh > H) dh = H; }
+            int ox = ((W - dw) / 2) & ~1, oy = ((H - dh) / 2) & ~1;
+            double ratio = fmax((double)pw / dw, (double)ph / dh);
+            int taps = ratio <= 1.2 ? 1 : ratio <= 2.4 ? 2 : 3;
+            for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "taps"), taps); }
+            int geo[4] = { ox, oy, dw, dh };
+            if (memcmp(t->geo, geo, sizeof geo) != 0) { // bars are black (limited range: Y 16, U and V 128); redraw them only on a change
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glClearColor(16.0f / 255, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glClearColor(128.0f / 255, 128.0f / 255, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+                memcpy(t->geo, geo, sizeof geo);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glViewport(ox, oy, dw, dh);
+            glUseProgram(progs[0]); glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glViewport(ox / 2, oy / 2, dw / 2, dh / 2);
+            glUseProgram(progs[1]); glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFinish(); // ponytail: CPU wait for the GPU; an EGL native fence would let VA wait on the GPU instead
         }
-        if (cs) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
-        // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
-        float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
-        for (int i = 0; i < 2; i++) {
-            glUseProgram(progs[i]);
-            glUniform1i(glGetUniformLocation(progs[i], "layers"), shown);
-            glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), shown, dst);
-            glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
-            glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
-            glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
-            glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
-        }
-        // Scale the source into the encoded frame. LUCH_ASPECT: "fit" (default) keeps the aspect ratio and adds black bars
-        // (a 21:9 screen on a 16:9 receiver); "fill" keeps it and crops the overflow; "stretch" fills the frame, distorted.
-        // Even offsets and sizes keep the chroma plane aligned. A picture on its side is as wide as the buffer is tall.
-        int pw = turns & 1 ? sh : sw, ph = turns & 1 ? sw : sh;
-        float fit = scale_mode == SCALE_FILL ? fmaxf((float)W / pw, (float)H / ph) : fminf((float)W / pw, (float)H / ph);
-        int dw = scale_mode == SCALE_STRETCH ? W : (int)(pw * fit + 0.5f) & ~1;
-        int dh = scale_mode == SCALE_STRETCH ? H : (int)(ph * fit + 0.5f) & ~1;
-        if (scale_mode == SCALE_FIT) { if (dw > W) dw = W; if (dh > H) dh = H; }
-        int ox = ((W - dw) / 2) & ~1, oy = ((H - dh) / 2) & ~1;
-        double ratio = fmax((double)pw / dw, (double)ph / dh);
-        int taps = ratio <= 1.2 ? 1 : ratio <= 2.4 ? 2 : 3;
-        for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "taps"), taps); }
-        int geo[4] = { ox, oy, dw, dh };
-        if (memcmp(t->geo, geo, sizeof geo) != 0) { // bars are black (limited range: Y 16, U and V 128); redraw them only on a change
-            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glClearColor(16.0f / 255, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glClearColor(128.0f / 255, 128.0f / 255, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-            memcpy(t->geo, geo, sizeof geo);
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glViewport(ox, oy, dw, dh);
-        glUseProgram(progs[0]); glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glViewport(ox / 2, oy / 2, dw / 2, dh / 2);
-        glUseProgram(progs[1]); glDrawArrays(GL_TRIANGLES, 0, 3);
-        glFinish(); // ponytail: CPU wait for the GPU; an EGL native fence would let VA wait on the GPU instead
         if (software) read_software_frame(t, f, W, H);
         int64_t t2 = mono_us();
 
@@ -1398,6 +1409,7 @@ int luch_kms_main(int argc, char **argv) {
         if (force_idr) { f->pict_type = AV_PICTURE_TYPE_I; f->flags |= AV_FRAME_FLAG_KEY; force_idr = 0; }
         ck_encoder(avcodec_send_frame(c, f), "send_frame");
         av_frame_free(&f);
+        if (as_is != VA_INVALID_ID && efc.refused) force_idr = 1; // that picture was an old one: the next is drawn anew
         int got = 0, r;
         while ((r = avcodec_receive_packet(c, pkt)) == 0) {
             got = 1; s_bytes += pkt->size; if (pkt->size > big) big = pkt->size;
@@ -1426,7 +1438,8 @@ int luch_kms_main(int argc, char **argv) {
             fprintf(stderr, "luch-kms: %d fps | grab %.2f ms, convert %.2f ms, encode %.2f ms, total %.2f ms (src %dx%d) | picture %.0f KB, most %d KB%s",
                     frames, s_grab / frames, s_conv / frames, s_enc / frames, (s_grab + s_conv + s_enc) / frames, sw, sh,
                     s_bytes / frames / 1e3, big / 1000, game_frames ? "" : "\n");
-            if (game_frames) fprintf(stderr, " | game: drawn to packet %.2f ms\n", s_game / game_frames);
+            if (game_frames) fprintf(stderr, " | game: drawn to packet %.2f ms, %ld as they are\n", s_game / game_frames, direct);
+            direct = 0;
             frames = game_frames = big = 0; s_grab = s_conv = s_enc = s_game = s_bytes = 0; stat_t = t3;
         }
     }

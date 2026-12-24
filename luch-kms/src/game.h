@@ -12,6 +12,7 @@
 typedef struct {
     int listener, fd; uid_t uid; uint32_t app; int always;
     Source s[VKCAP_BUFFERS]; uint64_t gen;
+    VASurfaceID va[VKCAP_BUFFERS]; // the same buffers for the encoder itself (efc.h), VA_INVALID_ID for none
     int held, next, next_sync;     // the buffer shown last (kept for a repeat), the newest one not shown yet, its sync file
     int64_t next_present, seen_at; // µs
     int done;                      // the held frame's sync file, for when its drawing ended
@@ -20,10 +21,12 @@ typedef struct {
 /// Listens for `uid`'s games: only that user's processes are let in.
 static void game_listen(Game *g, uid_t uid) {
     memset(g, 0, sizeof *g);
+    for (int i = 0; i < VKCAP_BUFFERS; i++) g->va[i] = VA_INVALID_ID;
     g->fd = g->listener = g->held = g->next = g->next_sync = g->done = -1; g->uid = uid;
     g->always = getenv("LUCH_KMS_GAMES_ALWAYS") != NULL;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "luch-vkcap-%u", (unsigned)uid);
+    const char *name = getenv("LUCH_VKCAP_SOCKET"); // for a test beside a show
+    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "%s-%u", name ? name : "luch-vkcap", (unsigned)uid);
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (s >= 0 && bind(s, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + 1 + n) == 0 && listen(s, 4) == 0) g->listener = s;
     else { fprintf(stderr, "luch-kms: no frames from games: %s\n", strerror(errno)); if (s >= 0) close(s); }
@@ -32,6 +35,10 @@ static void game_listen(Game *g, uid_t uid) {
 static void game_drop_buffers(Game *g, EGLDisplay d) {
     for (int i = 0; i < VKCAP_BUFFERS; i++) if (g->s[i].tex) { glDeleteTextures(1, &g->s[i].tex); eglDestroyImage(d, g->s[i].img); close(g->s[i].fd); }
     memset(g->s, 0, sizeof g->s);
+    for (int i = 0; i < VKCAP_BUFFERS; i++) {
+        if (g->va[i] != VA_INVALID_ID) vaDestroySurfaces(efc.dpy, &g->va[i], 1);
+        g->va[i] = VA_INVALID_ID;
+    }
     if (g->next_sync >= 0) close(g->next_sync);
     g->held = g->next = g->next_sync = -1; g->gen = 0; g->seen_at = 0;
 }
@@ -47,6 +54,7 @@ static void game_buffers(Game *g, EGLDisplay d, const VkcapMsg *m, int *fds, int
     for (int i = 0; i < n; i++) {
         EGLImage img = egl_import(d, fds[i], m->fourcc, m->w, m->h, m->modifier, 1, &m->offset[i], &m->pitch[i]);
         if (img == EGL_NO_IMAGE) { fprintf(stderr, "luch-kms: a game's buffers do not import: %s\n", import_why); game_drop_buffers(g, d); return; }
+        g->va[i] = efc_import(fds[i], m->fourcc, m->w, m->h, m->modifier, m->offset[i], m->pitch[i]);
         Source *s = &g->s[i];
         s->img = img; s->fd = fds[i]; fds[i] = -1; s->w = m->w; s->h = m->h;
         glGenTextures(1, &s->tex); glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->tex);
@@ -99,7 +107,20 @@ static int game_live(const Game *g, int64_t now) {
            (g->always || (alone && (!g->app || g->app == alone)));
 }
 
-/// The game's picture to send now: its newest, else the last one again. The GPU waits for the game's own work on it.
+/// The picture to send now as the encoder's own surface, when it is of the encoder's size.
+static VASurfaceID game_surface(const Game *g, int W, int H) {
+    int i = g->next >= 0 ? g->next : g->held;
+    return i >= 0 && g->s[i].w == W && g->s[i].h == H ? g->va[i] : VA_INVALID_ID;
+}
+
+/// Until the game's drawing of the held picture is done.
+static void game_wait(const Game *g) {
+    struct pollfd p = { .fd = g->done, .events = POLLIN };
+    if (g->done >= 0) poll(&p, 1, 100);
+}
+
+/// The game's picture to send now: its newest, else the last one again. The GPU waits for the game's own work on it
+/// (without a display `d`: the caller waits, game_wait).
 static Source *game_take(Game *g, EGLDisplay d, int64_t *present) {
     *present = 0;
     if (g->next >= 0) {
@@ -107,6 +128,7 @@ static Source *game_take(Game *g, EGLDisplay d, int64_t *present) {
         g->held = g->next; g->next = -1; *present = g->next_present;
         if (g->done >= 0) close(g->done);
         g->done = g->next_sync >= 0 ? fcntl(g->next_sync, F_DUPFD_CLOEXEC, 0) : -1;
+        if (d == EGL_NO_DISPLAY && g->next_sync >= 0) { close(g->next_sync); g->next_sync = -1; }
         if (g->next_sync >= 0) {
             const EGLAttrib a[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, g->next_sync, EGL_NONE };
             EGLSync s = eglCreateSync(d, EGL_SYNC_NATIVE_FENCE_ANDROID, a); // takes the file

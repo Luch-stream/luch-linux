@@ -79,7 +79,8 @@ static int connected(void) {
     if (t - tried_at < 1000000000LL) return 0;
     tried_at = t;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "luch-vkcap-%u", (unsigned)getuid());
+    const char *name = getenv("LUCH_VKCAP_SOCKET"); // for a test beside a show
+    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "%s-%u", name ? name : "luch-vkcap", (unsigned)getuid());
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (s < 0) return 0;
     if (connect(s, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + 1 + n) != 0) { close(s); return 0; }
