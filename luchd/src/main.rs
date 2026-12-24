@@ -6518,8 +6518,20 @@ impl Drop for Starting {
 
 /// A show to `row` about to start; refused while one is on there (`on`) or is being started.
 fn starting(on: bool, row: &str) -> fdo::Result<Starting> {
-    if on || !STARTING.lock().unwrap().insert(row.to_string()) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    starting_as(on, row, &format!("mirroring to {row}"), row)
+}
+
+/// As `starting`, its refusal in the words of the caller's kind of show: `on_words` follows "already " when one is on
+/// there; `name` is the receiver as the person knows it. A start still under way (a TV asking for a code waits until it
+/// is typed, LUCH Deck 2026-12-24: later taps were told "already playing" while nothing played) says so instead.
+fn starting_as(on: bool, row: &str, on_words: &str, name: &str) -> fdo::Result<Starting> {
+    if on {
+        return Err(fdo::Error::Failed(format!("already {on_words}")));
+    }
+    if !STARTING.lock().unwrap().insert(row.to_string()) {
+        return Err(fdo::Error::Failed(format!(
+            "a show to {name} is still starting: wait until it begins or fails (a TV that asks for a code waits for it)"
+        )));
     }
     Ok(Starting(row.to_string()))
 }
@@ -8199,8 +8211,8 @@ async fn start_airplay(
 ) -> fdo::Result<()> {
     use airplay::session::Options;
     let id = d.id.clone();
-    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
-        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
+    let on = st.lock().await.mirrors.contains_key(&id);
+    let _starting = starting_as(on, &id, &format!("playing to {}", d.name), &d.name)?;
     let o = Options {
         delay: airplay_delay(),
         volume: None,
@@ -8451,8 +8463,8 @@ async fn start_airplay_screen(
             )))
         }
     };
-    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
-        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
+    let on = st.lock().await.mirrors.contains_key(&id);
+    let _starting = starting_as(on, &id, &format!("playing to {}", d.name), &d.name)?;
     let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
         .await
         .unwrap_or_default();
@@ -11663,7 +11675,7 @@ mod tests {
         let first = super::starting(false, "cast:living-room").expect("the first start");
         let again = super::starting(false, "cast:living-room");
         assert!(
-            matches!(&again, Err(zbus::fdo::Error::Failed(e)) if e == "already mirroring to cast:living-room"),
+            matches!(&again, Err(zbus::fdo::Error::Failed(e)) if e.starts_with("a show to cast:living-room is still starting")),
             "{:?}",
             again.err()
         );
@@ -11672,8 +11684,22 @@ mod tests {
             "another row starts meanwhile"
         );
         assert!(
-            super::starting(true, "cast:bedroom").is_err(),
+            matches!(super::starting(true, "cast:bedroom"), Err(zbus::fdo::Error::Failed(e)) if e == "already mirroring to cast:bedroom"),
             "one on there"
+        );
+        // AirPlay's words: the name, and a start under way is not "already playing" (the Deck, 2026-12-24).
+        let pairing =
+            super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").expect("the first");
+        assert!(
+            matches!(super::starting_as(false, "airplay:mac", "playing to Mac", "Mac"), Err(zbus::fdo::Error::Failed(e)) if e.starts_with("a show to Mac is still starting")),
+        );
+        assert!(
+            matches!(super::starting_as(true, "airplay:tv", "playing to TV", "TV"), Err(zbus::fdo::Error::Failed(e)) if e == "already playing to TV"),
+        );
+        drop(pairing);
+        assert!(
+            super::starting_as(false, "airplay:mac", "playing to Mac", "Mac").is_ok(),
+            "a failed pairing leaves no start behind"
         );
         drop(first);
         assert!(
