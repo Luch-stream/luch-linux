@@ -928,11 +928,11 @@ static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS)
     c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
     c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
-    // A picture in fast motion may take more than its share of KBPS (LUCH_KMS_PEAK_KBPS): held to one frame's worth, it
-    // showed as blocks for a moment.
-    const char *burst = getenv("LUCH_KMS_PEAK_KBPS");
-    int64_t peak = burst && atoi(burst) > KBPS ? atoi(burst) : KBPS;
-    c->bit_rate = (int64_t)KBPS * 1000; c->rc_max_rate = peak * 1000; c->rc_buffer_size = (int)(peak * 1000 / FPS);
+    // CBR in a VBV of one frame, or of LUCH_KMS_BURST_KB: a picture in fast motion then takes more than its share, paid
+    // back by the next ones, so the rate stays (a higher peak rate instead filled a Wi-Fi: 85 Mbit/s at 120 fps).
+    const char *burst = getenv("LUCH_KMS_BURST_KB");
+    int64_t one = (int64_t)KBPS * 1000 / FPS, big = burst ? atoll(burst) * 8000 : 0;
+    c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)(big > one ? big : one);
     c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
     c->compression_level = 7;
 }
