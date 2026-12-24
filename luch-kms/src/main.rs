@@ -67,6 +67,8 @@ fn options(line: &str) -> Option<Vec<String>> {
             // H.264 on the CPU at once: luchd's last rung, after the GPU's encoders refused.
             "--encode" => ["va", "cpu"].contains(&v),
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
+            // A client's line only (`--serve`): the talk it speaks, answered before the stream (hello()).
+            "--hello" => v.parse::<u32>().is_ok(),
             _ => false,
         };
         if !ok {
@@ -126,6 +128,27 @@ fn as_user<T>(uid: Option<u32>, make: impl FnOnce() -> std::io::Result<T>) -> st
     made
 }
 
+/// The socket's talk this luch-kms speaks (luchd's KMS_HELLO): a client's `--hello N` is answered with one line,
+/// `luch-kms <version> hello HELLO`, before the stream, so a luchd knows its helper is not one left from before.
+const HELLO: u32 = 1;
+
+/// A client's options without its `--hello` (the grabber takes no such option), and whether it said one.
+fn hello(args: Vec<String>) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut said = false;
+    let mut it = args.into_iter();
+    while let Some(k) = it.next() {
+        let v = it.next().unwrap_or_default();
+        if k == "--hello" {
+            said = true;
+        } else {
+            out.push(k);
+            out.push(v);
+        }
+    }
+    (out, said)
+}
+
 fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
     let listener = listen(Path::new(path), uid)?;
     eprintln!("luch-kms: serving {path}");
@@ -141,10 +164,23 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
         {
             line.push(b[0]);
         }
-        let Some(args) = options(&String::from_utf8_lossy(&line)) else {
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let Some(args) = options(&line) else {
             eprintln!("luch-kms: refused options");
+            // A client that said hello gets told why; an older one (no hello) only sees the connection end, as before.
+            if line.contains("--hello") {
+                use std::io::Write;
+                let _ = writeln!(conn, "luch-kms refused: {}", line.trim());
+            }
             continue;
         };
+        let (args, said_hello) = hello(args);
+        if said_hello {
+            use std::io::Write;
+            if writeln!(conn, "luch-kms {} hello {HELLO}", env!("CARGO_PKG_VERSION")).is_err() {
+                continue;
+            }
+        }
         let Ok(input) = conn.try_clone() else {
             continue;
         };
@@ -213,9 +249,10 @@ fn command(args: &[String]) -> Run {
         .collect();
     match options(&line.join(" ")) {
         Some(_)
-            if line
-                .iter()
-                .all(|a| !a.is_empty() && !a.contains(char::is_whitespace)) =>
+            if !line.contains(&"--hello")
+                && line
+                    .iter()
+                    .all(|a| !a.is_empty() && !a.contains(char::is_whitespace)) =>
         {
             Run::Grab
         }
@@ -360,6 +397,52 @@ mod tests {
         assert_eq!(mode("luch/kms.sock"), 0o600);
         UnixStream::connect(&socket).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A luchd's hello is answered and kept from the grabber; on the command line it is no option of luch-kms's.
+    #[test]
+    fn a_hello_is_answered_and_not_passed_on() {
+        let args = options("--size 1280x720 --fps 60 --hello 1 --codec h264").unwrap();
+        let (args, said) = super::hello(args);
+        assert!(said);
+        assert_eq!(args, ["--size", "1280x720", "--fps", "60", "--codec", "h264"]);
+        let (_, said) = super::hello(options("--size 1280x720").unwrap());
+        assert!(!said, "an older luchd says none");
+        assert!(options("--hello soon").is_none());
+        assert!(matches!(run(&["--hello", "1"]), Run::Wrong(_)));
+    }
+
+    /// The serving socket's answer to a hello: one line before the stream; to a line it refuses, why.
+    #[test]
+    fn the_socket_answers_a_hello_before_the_stream() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+        let root = std::env::temp_dir().join(format!("luch-kms-hello-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let socket = root.join("kms.sock");
+        let path = socket.to_str().unwrap().to_string();
+        std::thread::spawn(move || super::serve(&path, None));
+        let connect = || {
+            for _ in 0..100 {
+                if let Ok(s) = UnixStream::connect(&socket) {
+                    return s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no socket");
+        };
+        let mut s = connect();
+        writeln!(s, "--size 1280x720 --vp9 1 --hello 1").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&s).read_line(&mut line).unwrap();
+        assert!(line.starts_with("luch-kms refused: "), "{line}");
+        // Taken: the hello line, then the grabber's stream (here a child that fails to grab: no KMS in a test).
+        let mut s = connect();
+        writeln!(s, "--size 1280x720 --hello 1").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&s).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), format!("luch-kms {} hello {}", env!("CARGO_PKG_VERSION"), super::HELLO));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
