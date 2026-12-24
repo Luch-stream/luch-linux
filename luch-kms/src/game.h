@@ -10,7 +10,7 @@
 #include <sys/un.h>
 
 typedef struct {
-    int listener, fd; uid_t uid; uint32_t app; int always;
+    int listener, fd; uid_t uid; uint32_t app, colour, nits; int always;
     Source s[VKCAP_BUFFERS]; uint64_t gen;
     VASurfaceID va[VKCAP_BUFFERS]; // the same buffers for the encoder itself (efc.h), VA_INVALID_ID for none
     int held, next, next_sync;     // the buffer shown last (kept for a repeat), the newest one not shown yet, its sync file
@@ -54,7 +54,8 @@ static void game_buffers(Game *g, EGLDisplay d, const VkcapMsg *m, int *fds, int
     for (int i = 0; i < n; i++) {
         EGLImage img = egl_import(d, fds[i], m->fourcc, m->w, m->h, m->modifier, 1, &m->offset[i], &m->pitch[i]);
         if (img == EGL_NO_IMAGE) { fprintf(stderr, "luch-kms: a game's buffers do not import: %s\n", import_why); game_drop_buffers(g, d); return; }
-        g->va[i] = efc_import(fds[i], m->fourcc, m->w, m->h, m->modifier, m->offset[i], m->pitch[i]);
+        // Only a picture already in the stream's own colour: the encoder changes the matrix, not the transfer.
+        if (m->colour == (uint32_t)efc.hdr) g->va[i] = efc_import(fds[i], m->fourcc, m->w, m->h, m->modifier, m->offset[i], m->pitch[i]);
         Source *s = &g->s[i];
         s->img = img; s->fd = fds[i]; fds[i] = -1; s->w = m->w; s->h = m->h;
         glGenTextures(1, &s->tex); glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->tex);
@@ -62,8 +63,8 @@ static void game_buffers(Game *g, EGLDisplay d, const VkcapMsg *m, int *fds, int
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         img_to_tex(GL_TEXTURE_EXTERNAL_OES, img);
     }
-    g->gen = m->gen; g->app = m->app;
-    fprintf(stderr, "luch-kms: frames from the game itself (app %u), %ux%u, modifier 0x%llx\n", m->app, m->w, m->h, (unsigned long long)m->modifier);
+    g->gen = m->gen; g->app = m->app; g->colour = m->colour; g->nits = 0;
+    fprintf(stderr, "luch-kms: frames from the game itself (app %u), %ux%u, %s, modifier 0x%llx\n", m->app, m->w, m->h, m->colour ? "HDR" : "SDR", (unsigned long long)m->modifier);
 }
 
 /// Takes in what the game sent; the newest frame wins, the ones it passes go back.
@@ -92,7 +93,7 @@ static void game_hear(Game *g, EGLDisplay d, int64_t now) {
         else if (m.type == VKCAP_FRAME && m.gen == g->gen && g->gen && m.index < VKCAP_BUFFERS) {
             if (g->next >= 0) game_release(g, g->next);
             if (g->next_sync >= 0) close(g->next_sync);
-            g->next = m.index; g->next_sync = -1; g->next_present = m.present_ns / 1000; g->seen_at = now;
+            g->next = m.index; g->next_sync = -1; g->next_present = m.present_ns / 1000; g->seen_at = now; g->nits = m.nits;
             if (n) { g->next_sync = fds[0]; fds[0] = -1; }
         }
         for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]);
@@ -100,7 +101,7 @@ static void game_hear(Game *g, EGLDisplay d, int64_t now) {
 }
 
 /// Whether the game draws now and has the screen to itself (otherwise the screen is taken, as without a game).
-/// LUCH_KMS_GAMES_ALWAYS=1: whatever is on the screen, for a test.
+/// LUCH_KMS_GAMES_ALWAYS=1: whatever is on the screen, and never the screen itself, for a test.
 static int game_live(const Game *g, int64_t now) {
     uint32_t alone = atomic_load(&alone_app);
     return g->fd >= 0 && g->gen && g->seen_at && now - g->seen_at < 250000 &&

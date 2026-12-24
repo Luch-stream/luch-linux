@@ -66,6 +66,7 @@ fn options(line: &str) -> Option<Vec<String>> {
             "--codec" => ["h264", "hevc", "av1"].contains(&v),
             // H.264 on the CPU at once: luchd's last rung, after the GPU's encoders refused.
             "--encode" => ["va", "cpu"].contains(&v),
+            "--colour" => ["sdr", "pq"].contains(&v),
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
             // A client's line only (`--serve`): the talk it speaks, answered before the stream (hello()).
             "--hello" => v.parse::<u32>().is_ok(),
@@ -209,11 +210,13 @@ const USAGE: &str = "\
 luch-kms: the screen straight from KMS, encoded on the GPU or CPU, for luchd (it starts it; nothing to run by hand)
 
 usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--encode va|cpu]
-                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--bench]
+                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--colour sdr|pq] [--bench]
                                     packets on stdout, `k` on stdin for a key frame, EOF quits;
                                     --bench: no packets, timing on stderr;
                                     an encoder that refuses exits with status 3,
-                                    its last words starting \"encoder refused: \"
+                                    its last words starting \"encoder refused: \";
+                                    --colour: the receiver takes HDR10 too, and luch-kms exits with status 4 when
+                                    the picture's own colour is the other (\"the colour is now pq\")
        luch-kms --serve SOCKET [--uid N]
                                     the same for a sandboxed luchd, one client a connection (as root)
        luch-kms --version | --help";
@@ -299,6 +302,10 @@ mod tests {
     use super::{command, listen, options, own, privileged_environment, Run, USAGE};
     use std::ffi::OsString;
 
+    /// `listen` sets the whole process's file mode mask for a moment: a folder another test makes just then would be
+    /// closed to it.
+    static MASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
@@ -364,6 +371,7 @@ mod tests {
 
     #[test]
     fn the_serving_socket_is_made_through_no_link() {
+        let _mask = MASK.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixStream;
         let root = std::env::temp_dir().join(format!("luch-kms-serve-{}", std::process::id()));
@@ -423,6 +431,7 @@ mod tests {
     /// The serving socket's answer to a hello: one line before the stream; to a line it refuses, why.
     #[test]
     fn the_socket_answers_a_hello_before_the_stream() {
+        let _mask = MASK.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{BufRead, Write};
         use std::os::unix::net::UnixStream;
         let root = std::env::temp_dir().join(format!("luch-kms-hello-{}", std::process::id()));

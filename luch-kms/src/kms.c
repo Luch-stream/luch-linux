@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
@@ -76,6 +77,11 @@ static void die_encoder(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); die_as(ENCODER_REFUSED_STATUS, "encoder refused: ", fmt, ap);
 }
 #define DIE(...) die_with(__VA_ARGS__)
+// luchd starts the show again in the colour named (ladder.rs, KMS_COLOUR): "the colour is now pq", "... now sdr".
+#define COLOUR_NOW "the colour is now %s"
+#define COLOUR_STATUS 4
+static void colour_now(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+static void colour_now(const char *fmt, ...) { va_list ap; va_start(ap, fmt); die_as(COLOUR_STATUS, "", fmt, ap); }
 static void ck(int r, const char *what) { if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); DIE("%s: %s", what, s); } }
 static void ck_encoder(int r, const char *what) {
     if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); die_encoder("%s: %s", what, s); }
@@ -397,6 +403,9 @@ static GLuint program(const char *frag, char *why, size_t n) {
 // (frag_source): six external samplers and the cursor's are more than some drivers have units for (LUCH-3A).
 #define FRAG_TOP "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n"
 #define FRAG_HEAD "uniform vec4 dst[6], area[6]; uniform int layers;\n" \
+                  /* Colours: tf[i] what layer i's pixels are (VKCAP_SDR 0, VKCAP_PQ 1, VKCAP_LINEAR 2), hdr what the    */ \
+                  /* stream is (0: BT.709 SDR, 1: BT.2020 PQ), peak the HDR picture's brightest in units of 203 cd/m².   */ \
+                  "uniform int tf[6]; uniform int cur_tf; uniform int hdr; uniform float peak;\n" \
                   "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
@@ -405,13 +414,28 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "bool inside(int i, vec2 p, out vec2 t) { vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
                   "  t = area[i].xy + q * area[i].zw;\n" \
                   "  return !(any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))); }\n" \
+                  "const mat3 TO2020 = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595);\n" \
+                  "const mat3 TO709 = mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349, 1.118730);\n" \
+                  /* Layer i's texel in the stream's colour. HDR to SDR as luchd's converted media (conv.c): highlights     */ \
+                  /* rolled off (extended Reinhard on the brightest channel), into BT.709, a 2.4 gamma.                      */ \
+                  "vec4 conv(vec4 k, int f, bool pre) { if (f == hdr) return k;\n" \
+                  "  float a = pre ? max(k.a, 0.001) : 1.0; vec3 e = k.rgb / a, l;\n" \
+                  "  if (f == 1) { vec3 p = pow(max(e, 0.0), vec3(1.0 / 78.84375));\n" \
+                  "    l = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125)) * (10000.0 / 203.0); }\n" \
+                  "  else l = f == 2 ? e * (80.0 / 203.0) : pow(max(e, 0.0), vec3(2.2));\n" \
+                  "  if (hdr == 1) { vec3 p = pow(clamp(TO2020 * l * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n" \
+                  "    e = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375)); }\n" \
+                  "  else { float m = max(l.r, max(l.g, l.b)); if (m > 0.0) l *= (1.0 + m / (peak * peak)) / (1.0 + m);\n" \
+                  "    if (f == 1) l = TO709 * l;\n" \
+                  "    e = pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.4)); }\n" \
+                  "  return vec4(e * a, k.a); }\n" \
                   "vec3 over(vec3 c, vec4 k, int i) {\n" \
                   "  if (how[i].y > 1.5) k.a = 1.0; else if (how[i].y > 0.5) k.rgb *= k.a;\n" \
                   "  k *= how[i].x; return k.rgb + c * (1.0 - k.a); }\n" \
                   "vec3 px_at(vec2 p) { vec3 c = blend(p);\n" \
                   "  if (has_cur) { vec2 q = (p - crect.xy) / crect.zw;\n" \
                   "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))) {\n" \
-                  "      vec4 k = texture(cur, q); c = k.rgb + c * (1.0 - k.a); } }\n" \
+                  "      vec4 k = conv(texture(cur, q), cur_tf, true); c = k.rgb + c * (1.0 - k.a); } }\n" \
                   "  return c; }\n" \
                   /* One bilinear tap per output pixel reads only 2x2 source texels: downscaling by more than ~1.3x then skips   */ \
                   /* texels unevenly and thin strokes (text) double or shimmer. Average taps x taps samples over the footprint. */ \
@@ -422,9 +446,13 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "  return sum / (n * n); }\n"
 static const char *FRAG_Y = FRAG_HEAD
     "void main() { vec3 c = px();\n"
+    /* 10 bits lie in the top of a 16-bit texel (P010). */
+    "  if (hdr == 1) { o = vec4((dot(c, vec3(0.2627, 0.6780, 0.0593)) * 876.0 + 64.0) * (64.0 / 65535.0), 0.0, 0.0, 1.0); return; }\n"
     "  o = vec4(dot(c, vec3(0.2126, 0.7152, 0.0722)) * (219.0/255.0) + 16.0/255.0, 0.0, 0.0, 1.0); }\n";
 static const char *FRAG_UV = FRAG_HEAD
     "void main() { vec3 c = px();\n"
+    "  if (hdr == 1) { float y = dot(c, vec3(0.2627, 0.6780, 0.0593));\n"
+    "    o = vec4((vec2((c.b - y) / 1.8814, (c.r - y) / 1.4746) * 896.0 + 512.0) * (64.0 / 65535.0), 0.0, 1.0); return; }\n"
     "  float u = dot(c, vec3(-0.1146, -0.3854, 0.5)) * (224.0/255.0) + 128.0/255.0;\n"
     "  float v = dot(c, vec3(0.5, -0.4542, -0.0458)) * (224.0/255.0) + 128.0/255.0;\n"
     "  o = vec4(u, v, 0.0, 1.0); }\n";
@@ -435,7 +463,7 @@ static int max_layers = MAX_LAYERS;
 /// A fragment shader of `body` (FRAG_Y or FRAG_UV) blending `n` layers: their samplers l0.. and blend(), which lays
 /// them over black bottom up, each layer's texture read inline by its own sampler's name. malloc'ed.
 static char *frag_source(const char *body, int n) {
-    size_t cap = strlen(FRAG_TOP) + strlen(body) + 256 + (size_t)n * 160;
+    size_t cap = strlen(FRAG_TOP) + strlen(body) + 256 + (size_t)n * 200;
     char *src = malloc(cap);
     if (!src) DIE("out of memory");
     size_t at = (size_t)snprintf(src, cap, "%suniform samplerExternalOES", FRAG_TOP);
@@ -443,8 +471,8 @@ static char *frag_source(const char *body, int n) {
     at += (size_t)snprintf(src + at, cap - at, ";\nvec3 blend(vec2 p);\n%s\nvec3 blend(vec2 p) { vec3 c = vec3(0.0); vec2 t;", body);
     for (int i = 0; i < n; i++)
         at += (size_t)snprintf(src + at, cap - at,
-                               "\n  if (%d >= layers) return c; if (inside(%d, p, t)) c = over(c, texture(l%d, t), %d);",
-                               i, i, i, i);
+                               "\n  if (%d >= layers) return c; if (inside(%d, p, t)) c = over(c, conv(texture(l%d, t), tf[%d], how[%d].y < 0.5), %d);",
+                               i, i, i, i, i, i);
     snprintf(src + at, cap - at, "\n  return c; }\n");
     return src;
 }
@@ -482,7 +510,7 @@ typedef struct { VASurfaceID id; GLuint fbo[2]; int geo[4]; } Target; // geo: pi
 static Target targets[16]; static int n_targets;
 
 /// Imported scanout buffer, keyed by KMS framebuffer id (the compositor cycles a few of them).
-typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; int w, h; } Source;
+typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; int w, h; uint32_t fourcc; } Source;
 /// Separate caches, one a plane: a new buffer of a plane or of the cursor must never evict another one being sampled,
 /// and a plane's buffers stay imported when the planes under it come and go.
 typedef struct { Source s[8]; int next; } Cache;
@@ -512,7 +540,7 @@ static Target *software_target(EGLDisplay d, int W, int H) {
     return t;
 }
 
-static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
+static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H, int hdr) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
     for (int i = 0; i < n_targets; i++) if (targets[i].id == id) return &targets[i];
     if (n_targets == 16) die_encoder("too many encoder surfaces");
@@ -530,7 +558,7 @@ static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
         const AVDRMPlaneDescriptor *P = &L->planes[dd->nb_layers == 2 ? 0 : l];
         const AVDRMObjectDescriptor *O = &dd->objects[P->object_index];
         uint32_t off = P->offset, pitch = P->pitch;
-        uint32_t fourcc = l == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88;
+        uint32_t fourcc = hdr ? (l == 0 ? DRM_FORMAT_R16 : DRM_FORMAT_GR1616) : l == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88;
         EGLImage img = egl_import(d, O->fd, fourcc, l == 0 ? W : W / 2, l == 0 ? AH : AH / 2, O->format_modifier, 1, &off, &pitch);
         if (img == EGL_NO_IMAGE) die_encoder("cannot bind encoder surface plane %d", l);
         GLuint tex; glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
@@ -615,12 +643,13 @@ static Source *source_for(Cache *cache, EGLDisplay d, int card, uint32_t fb_id, 
     EGLImage img = egl_import(d, fd, fb->pixel_format, fb->width, fb->height, fb_modifier(fb->flags, fb->modifier), np,
                               fb->offsets, fb->pitches);
     *w = fb->width; *h = fb->height;
+    uint32_t fourcc = fb->pixel_format;
     drmModeFreeFB2(fb);
     if (img == EGL_NO_IMAGE) { close(fd); return NULL; }
     import_why[0] = 0;
     Source *s = &sources[cache->next++ % 8];
     if (s->tex) { glDeleteTextures(1, &s->tex); eglDestroyImage(d, s->img); close(s->fd); }
-    s->fb_id = fb_id; s->ino = ino; s->img = img; s->fd = fd; s->w = *w; s->h = *h;
+    s->fb_id = fb_id; s->ino = ino; s->img = img; s->fd = fd; s->w = *w; s->h = *h; s->fourcc = fourcc;
     glGenTextures(1, &s->tex); glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->tex);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -669,9 +698,9 @@ static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
 
 /// A plane that may show part of the screen, with the ids of the properties read for every frame.
 // z: stands in for zpos on a plane without it; none, coverage: those values of "pixel blend mode".
-typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos, alpha, blend; uint64_t z, none, coverage; } Plane;
+typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos, alpha, blend, tf; uint64_t z, none, coverage, tf_pq; } Plane; // tf: AMD_PLANE_DEGAMMA_TF, where there is one, and its value for PQ
 /// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
-typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; uint32_t alpha, mode; } Layer; // plane: index in the list
+typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; uint32_t alpha, mode; int tf; } Layer; // plane: index in the list
 
 /// The ids of a plane's "alpha" and "pixel blend mode" (0 without them) and the values the modes are told by.
 static void blend_props(int fd, Plane *q) {
@@ -683,6 +712,11 @@ static void blend_props(int fd, Plane *q) {
         if (!strcmp(r->enums[i].name, "None")) q->none = r->enums[i].value;
         if (!strcmp(r->enums[i].name, "Coverage")) q->coverage = r->enums[i].value;
     }
+    drmModeFreeProperty(r);
+    q->tf_pq = UINT64_MAX;
+    prop_by_name(fd, q->id, "AMD_PLANE_DEGAMMA_TF", &q->tf);
+    r = q->tf ? drmModeGetProperty(fd, q->tf) : NULL;
+    for (int i = 0; r && i < r->count_enums; i++) if (!strcmp(r->enums[i].name, "PQ EOTF")) q->tf_pq = r->enums[i].value;
     drmModeFreeProperty(r);
 }
 
@@ -740,6 +774,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
         drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, q->id, DRM_MODE_OBJECT_PLANE);
         Layer l; memset(&l, 0, sizeof l);
         l.plane = i;
+        l.tf = -1; // not said: the screen's own
         l.alpha = 0xffff; // opaque, premultiplied: a plane without these properties
         uint32_t on = 0;
         uint64_t lz = q->z;
@@ -749,6 +784,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
             else if (id == q->crtc) on = (uint32_t)v;
             else if (id == q->zpos) lz = v;
             else if (id == q->alpha) l.alpha = (uint32_t)v;
+            else if (q->tf && id == q->tf) l.tf = v == q->tf_pq ? VKCAP_PQ : v ? VKCAP_SDR : -1;
             else if (id == q->blend) l.mode = v == q->coverage ? 1 : v == q->none ? 2 : 0;
             else if (id == q->x) l.x = (int64_t)v; // CRTC_X/Y are signed
             else if (id == q->y) l.y = (int64_t)v;
@@ -846,6 +882,41 @@ static int unread_step(Unread *u, int64_t t, int on_screen, int shown) {
 }
 
 /// The size of the picture `crtc` drives now; left as it was while the display is off.
+/// What gamescope told the display of a plane's pixels: VKCAP_PQ, VKCAP_SDR, -1 when it is not said.
+static int plane_tf(int fd, const Plane *q) {
+    uint32_t id = 0;
+    uint64_t v = q->tf ? prop_by_name(fd, q->id, "AMD_PLANE_DEGAMMA_TF", &id) : 0;
+    return v == q->tf_pq ? VKCAP_PQ : v ? VKCAP_SDR : -1;
+}
+
+/// Whether the display on `crtc` is driven in HDR10 (its connector's HDR_OUTPUT_METADATA says PQ), and the brightest it
+/// was told of (cd/m², 0 unknown).
+static int screen_pq(int fd, uint32_t crtc, uint32_t *nits) {
+    int pq = 0;
+    *nits = 0;
+    drmModeRes *res = drmModeGetResources(fd);
+    for (int i = 0; res && i < res->count_connectors && !pq; i++) {
+        drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, res->connectors[i], DRM_MODE_OBJECT_CONNECTOR);
+        uint64_t on = 0, blob = 0;
+        for (uint32_t j = 0; pr && j < pr->count_props; j++) {
+            drmModePropertyRes *r = drmModeGetProperty(fd, pr->props[j]);
+            if (r && !strcmp(r->name, "CRTC_ID")) on = pr->prop_values[j];
+            if (r && !strcmp(r->name, "HDR_OUTPUT_METADATA")) blob = pr->prop_values[j];
+            drmModeFreeProperty(r);
+        }
+        drmModeFreeObjectProperties(pr);
+        drmModePropertyBlobRes *b = on == crtc && blob ? drmModeGetPropertyBlob(fd, (uint32_t)blob) : NULL;
+        if (b && b->length >= sizeof(struct hdr_output_metadata)) {
+            const struct hdr_output_metadata *m = b->data;
+            pq = m->hdmi_metadata_type1.eotf == 2;
+            *nits = m->hdmi_metadata_type1.max_cll ? m->hdmi_metadata_type1.max_cll : m->hdmi_metadata_type1.max_display_mastering_luminance;
+        }
+        drmModeFreePropertyBlob(b);
+    }
+    drmModeFreeResources(res);
+    return pq;
+}
+
 static void read_mode(int fd, uint32_t crtc, int *w, int *h) {
     drmModeCrtc *m = drmModeGetCrtc(fd, crtc);
     if (m && m->mode_valid) { *w = m->mode.hdisplay; *h = m->mode.vdisplay; }
@@ -996,7 +1067,7 @@ static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const c
 // offers them only when it opened them, and steps down the ladder when they refuse here. -1 with the words in `why`
 // when no encoder opens; `*codec_name` becomes the one that did.
 static int open_encoder(const char *render, const char **codec_name, int cpu, int nvidia, int W, int H, int FPS, int KBPS,
-                        const char *profile, AVCodecContext **out, AVBufferRef **out_pool, int *software, char *why,
+                        int hdr, const char *profile, AVCodecContext **out, AVBufferRef **out_pool, int *software, char *why,
                         size_t n) {
     int h264 = !strcmp(*codec_name, "h264_vaapi");
     AVBufferRef *drm_dev = NULL, *va_dev = NULL, *pool = NULL;
@@ -1005,6 +1076,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
     const char *failed = NULL;
     char err[128];
     *software = 0;
+    if (hdr && (cpu || h264)) { snprintf(why, n, "HDR goes in HEVC or AV1 on the GPU only"); return -1; }
     if (cpu && !h264) { snprintf(why, n, "%s is not encoded on the CPU", *codec_name); return -1; }
     if (cpu) {
         failed = "the CPU asked for";
@@ -1014,11 +1086,11 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
     } else {
         pool = av_hwframe_ctx_alloc(va_dev);
         AVHWFramesContext *pf = (void *)pool->data;
-        pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
+        pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = hdr ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
         if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
     }
     int missing = 0;
-    if (!failed) efc_init(((AVVAAPIDeviceContext *)((AVHWDeviceContext *)va_dev->data)->hwctx)->display, 0);
+    if (!failed) efc_init(((AVVAAPIDeviceContext *)((AVHWDeviceContext *)va_dev->data)->hwctx)->display, hdr);
     if (!failed) {
         const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
         if (!codec) {
@@ -1030,6 +1102,10 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
             AVDictionary *o = NULL;
             av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
             av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+            if (hdr) { // HDR10: BT.2020 in PQ, limited range, 10 bits, told in the stream itself (its VUI, PROTOCOL.md 4)
+                c->colorspace = AVCOL_SPC_BT2020_NCL; c->color_primaries = AVCOL_PRI_BT2020; c->color_trc = AVCOL_TRC_SMPTE2084;
+                if (!strcmp(*codec_name, "hevc_vaapi")) { av_dict_set(&o, "profile", "main10", 0); av_dict_set(&o, "sei", "hdr", 0); }
+            }
             // The driver's speed/quality level. Mesa's radeonsi takes 1 as its speed preset (a Steam Deck: 1080p
             // in 4.8 ms, not 9.6); Intel's driver reads 1 as its best quality, so only radeonsi gets it by default.
             // LUCH_KMS_QUALITY=N sets it on any driver, for measuring.
@@ -1055,6 +1131,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
         char va_why[192], nv_why[192] = "";
         if (missing) snprintf(va_why, sizeof va_why, "%s not available (FFmpeg too old or built without it)", failed);
         else snprintf(va_why, sizeof va_why, "%s: %s", failed, cpu ? "-" : err);
+        if (hdr) { snprintf(why, n, "%s in 10 bits", va_why); return -1; }
         const char *nv = cpu || !nvidia ? NULL : nvenc_name(*codec_name);
         if (nv && open_nvenc(nv, W, H, FPS, KBPS, profile, &c, nv_why, sizeof nv_why) == 0) {
             fprintf(stderr, "luch-kms: %s; %s instead\n", va_why, nv);
@@ -1101,7 +1178,7 @@ int luch_kms_main(int argc, char **argv) {
     const char *render_env = getenv("LUCH_KMS_RENDER");
     int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0, max_fps = 0;
     const char *codec_name = "h264_vaapi", *profile = NULL;
-    int cpu = 0;
+    int cpu = 0, hdr = 0, follow = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &W, &H);
@@ -1110,6 +1187,9 @@ int luch_kms_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) keepalive_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-fps") && i + 1 < argc) max_fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
+        // The stream's colour, for a receiver that takes both: luch-kms ends when the picture's own is the other for a
+        // while (COLOUR_NOW), and luchd starts again in it. Without the option: SDR throughout.
+        else if (!strcmp(argv[i], "--colour") && i + 1 < argc) { hdr = !strcmp(argv[++i], "pq"); follow = 1; }
         else if (!strcmp(argv[i], "--encode") && i + 1 < argc) cpu = !strcmp(argv[++i], "cpu");
         else if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
             i++;
@@ -1204,12 +1284,12 @@ int luch_kms_main(int argc, char **argv) {
     AVCodecContext *c = NULL;
     int software = 0;
     char refused[384];
-    if (open_encoder(render, &codec_name, cpu, render_is_nvidia(render), W, H, FPS, KBPS, profile, &c, &pool, &software,
+    if (open_encoder(render, &codec_name, cpu, render_is_nvidia(render), W, H, FPS, KBPS, hdr, profile, &c, &pool, &software,
                      refused, sizeof refused) < 0)
         die_encoder("%s", refused);
-    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
+    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)%s\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
-            !software ? "VA" : strstr(codec_name, "_nvenc") ? "NVENC" : "CPU");
+            !software ? "VA" : strstr(codec_name, "_nvenc") ? "NVENC" : "CPU", hdr ? ", HDR10" : "");
 
     // The screen: the CRTC of the plane found above, and every plane that can show on it.
     Plane planes[MAX_PLANES];
@@ -1233,6 +1313,12 @@ int luch_kms_main(int argc, char **argv) {
     const char *fail_env = getenv("LUCH_ENCODER");
     long fail_after = fail_env && !strncmp(fail_env, "fail-after:", 11) ? atol(fail_env + 11) : 0;
     long direct = 0;
+    uint32_t screen_nits = 0;
+    int pq_screen = screen_pq(card, crtc, &screen_nits);
+    Plane one = { .id = plane }; // the only plane read where the display turns it itself (compose 0)
+    blend_props(card, &one);
+    int one_tf = plane_tf(card, &one);
+    int64_t screen_at = mono_us(), other_since = 0, shown_since = 0;
     double s_grab = 0, s_conv = 0, s_enc = 0, s_game = 0, s_bytes = 0;
     int game_frames = 0, big = 0, game_was = 0;
     int64_t stat_t = mono_us();
@@ -1273,11 +1359,13 @@ int luch_kms_main(int argc, char **argv) {
             if (!software && !efc.refused && game_surface(&game, W, H) != VA_INVALID_ID) as_is = game_surface(&game, W, H);
             drawn = game_take(&game, as_is == VA_INVALID_ID ? egl : EGL_NO_DISPLAY, &present);
         }
+        if (game.always && !drawn) continue; // a test takes nothing of the screen
         if (!!drawn != game_was) {
             game_was = !!drawn;
             fprintf(stderr, "luch-kms: %s\n", drawn ? "the game's frames" : "the screen's frames");
             for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "rot"), drawn ? 0 : turns); }
         }
+        if (t0 - screen_at > 1000000) { pq_screen = screen_pq(card, crtc, &screen_nits); one_tf = plane_tf(card, &one); screen_at = t0; }
         if (drawn) count = 0;
         else if (compose) {
             plane_buffers(card, crtc, planes, n_planes, fbs);
@@ -1306,6 +1394,7 @@ int luch_kms_main(int argc, char **argv) {
         int sw = screen_w, sh = screen_h, shown = 0;
         Source *sources[MAX_LAYERS];
         float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS], how[2 * MAX_LAYERS];
+        GLint tf[MAX_LAYERS]; int hdr_pixels = 0;
         for (int i = 0; i < count; i++) {
             int w = 0, h = 0;
             Source *s = source_for(&plane_cache[layers[i].plane], egl, card, layers[i].fb, &w, &h);
@@ -1325,11 +1414,16 @@ int luch_kms_main(int argc, char **argv) {
             memcpy(&dst[4 * shown], where, sizeof where);
             memcpy(&area[4 * shown], part, sizeof part);
             how[2 * shown] = opacity; how[2 * shown + 1] = mode;
+            // What its pixels are: linear light in floating point, what gamescope told the display, else the display's own.
+            tf[shown] = s->fourcc == DRM_FORMAT_XBGR16161616F || s->fourcc == DRM_FORMAT_ABGR16161616F ? VKCAP_LINEAR
+                      : (compose ? l->tf : one_tf) >= 0 ? (compose ? l->tf : one_tf) : pq_screen ? VKCAP_PQ : VKCAP_SDR;
+            hdr_pixels |= tf[shown] != VKCAP_SDR;
             sources[shown++] = s;
         }
         if (drawn) {
             static const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
             memcpy(dst, whole, sizeof whole); memcpy(area, whole, sizeof whole); how[0] = 1.0f; how[1] = 0.0f;
+            tf[shown] = game.colour; hdr_pixels = game.colour != VKCAP_SDR;
             sources[shown++] = drawn; sw = drawn->w; sh = drawn->h;
         }
         if (!shown) {
@@ -1347,6 +1441,18 @@ int luch_kms_main(int argc, char **argv) {
         int cw = 0, ch = 0;
         Source *cs = cur.fb ? source_for(&cursor_cache, egl, card, cur.fb, &cw, &ch) : NULL;
 
+        // The picture's own colour: the game's, what gamescope says of the focused app (it draws SDR ones in PQ too on an HDR
+        // display), else the pixels'. Another than the stream's for a second (at the start at once): luchd starts again.
+        int app = atomic_load(&app_hdr), wants = drawn || app < 0 ? hdr_pixels : app;
+        if (!shown_since) shown_since = t0;
+        if (wants == hdr) other_since = 0;
+        else if (follow) {
+            if (!other_since) other_since = t0;
+            if (t0 - other_since > (t0 - shown_since < 500000 ? 100000 : 1000000)) colour_now(COLOUR_NOW, wants ? "pq" : "sdr");
+        }
+        float nits = drawn && game.nits ? game.nits : !drawn && screen_nits ? screen_nits : 1000;
+        float peak = fmaxf(nits / 203.0f, 1.0f);
+
         AVFrame *f = av_frame_alloc();
         Target *t = NULL;
         if (software) {
@@ -1355,7 +1461,7 @@ int luch_kms_main(int argc, char **argv) {
             t = software_target(egl, W, H);
         } else {
             ck_encoder(av_hwframe_get_buffer(pool, f, 0), "surface");
-            if (as_is == VA_INVALID_ID) t = target_for(egl, f, W, H);
+            if (as_is == VA_INVALID_ID) t = target_for(egl, f, W, H, hdr);
         }
         int64_t t1 = mono_us();
 
@@ -1375,6 +1481,10 @@ int luch_kms_main(int argc, char **argv) {
                 glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), shown, dst);
                 glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
                 glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
+                glUniform1iv(glGetUniformLocation(progs[i], "tf[0]"), shown, tf);
+                glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR);
+                glUniform1i(glGetUniformLocation(progs[i], "hdr"), hdr);
+                glUniform1f(glGetUniformLocation(progs[i], "peak"), peak);
                 glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
                 glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
             }
@@ -1392,8 +1502,8 @@ int luch_kms_main(int argc, char **argv) {
             for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "taps"), taps); }
             int geo[4] = { ox, oy, dw, dh };
             if (memcmp(t->geo, geo, sizeof geo) != 0) { // bars are black (limited range: Y 16, U and V 128); redraw them only on a change
-                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glClearColor(16.0f / 255, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glClearColor(128.0f / 255, 128.0f / 255, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glClearColor(hdr ? 64 * 64.0f / 65535 : 16.0f / 255, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+                glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); { float grey = hdr ? 512 * 64.0f / 65535 : 128.0f / 255; glClearColor(grey, grey, 0, 1); } glClear(GL_COLOR_BUFFER_BIT);
                 memcpy(t->geo, geo, sizeof geo);
             }
             glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glViewport(ox, oy, dw, dh);
@@ -1406,6 +1516,18 @@ int luch_kms_main(int argc, char **argv) {
         int64_t t2 = mono_us();
 
         f->pts = t0;
+        if (hdr && hdr_pixels) { // what the display is told of the picture (SMPTE ST 2086 in BT.2020, CTA-861.3)
+            AVMasteringDisplayMetadata *m = av_mastering_display_metadata_create_side_data(f);
+            AVContentLightMetadata *cl = av_content_light_metadata_create_side_data(f);
+            static const int xy[3][2] = {{35400, 14600}, {8500, 39850}, {6550, 2300}};
+            if (m) {
+                for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) m->display_primaries[i][j] = av_make_q(xy[i][j], 50000);
+                m->white_point[0] = av_make_q(15635, 50000); m->white_point[1] = av_make_q(16450, 50000);
+                m->max_luminance = av_make_q((int)nits, 1); m->min_luminance = av_make_q(1, 10000);
+                m->has_primaries = m->has_luminance = 1;
+            }
+            if (cl) cl->MaxCLL = (unsigned)nits;
+        }
         if (force_idr) { f->pict_type = AV_PICTURE_TYPE_I; f->flags |= AV_FRAME_FLAG_KEY; force_idr = 0; }
         ck_encoder(avcodec_send_frame(c, f), "send_frame");
         av_frame_free(&f);
@@ -1450,7 +1572,7 @@ int luch_kms_main(int argc, char **argv) {
 // of its refusal in `why`. luch-kms' tests call it; the grabber does the same through open_encoder.
 int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, char *why, size_t n) {
     AVCodecContext *c = NULL; AVBufferRef *pool = NULL; int software = 0;
-    if (open_encoder(render, &codec, cpu, render_is_nvidia(render), 256, 144, 60, 1000, NULL, &c, &pool, &software, why,
+    if (open_encoder(render, &codec, cpu, render_is_nvidia(render), 256, 144, 60, 1000, 0, NULL, &c, &pool, &software, why,
                      n) < 0)
         return 1;
     avcodec_free_context(&c); av_buffer_unref(&pool);
@@ -1494,7 +1616,7 @@ int luch_kms_unread_gives_up(const int64_t *t, const int *on_screen, const int *
 // luch_kms_encoder_refusal with the screen on NVIDIA's GPU (`nvidia`) or another's, whatever `render` is.
 int luch_kms_encoder_refusal_as(const char *render, const char *codec, int cpu, int nvidia, char *why, size_t n) {
     AVCodecContext *c = NULL; AVBufferRef *pool = NULL; int software = 0;
-    if (open_encoder(render, &codec, cpu, nvidia, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
+    if (open_encoder(render, &codec, cpu, nvidia, 256, 144, 60, 1000, 0, NULL, &c, &pool, &software, why, n) < 0) return 1;
     avcodec_free_context(&c); av_buffer_unref(&pool);
     return 0;
 }

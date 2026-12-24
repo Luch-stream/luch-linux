@@ -12,6 +12,8 @@
 
 /// The app whose picture alone is on the screen, 0 for none: another one, Steam, something over it, or no gamescope.
 static _Atomic uint32_t alone_app;
+/// Whether the focused app draws in HDR, -1 while no gamescope says.
+static _Atomic int app_hdr = -1;
 
 #define XCB(X) X(connect) X(connection_has_error) X(disconnect) X(get_setup) X(setup_roots_iterator) X(intern_atom) \
     X(intern_atom_reply) X(get_property) X(get_property_reply) X(get_property_value) X(get_property_value_length) \
@@ -23,8 +25,9 @@ static struct {
 #undef X
 } x;
 
-enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_COUNT };
-static const char *const ATOMS[A_COUNT] = { "GAMESCOPE_FOCUSED_APP_GFX", "STEAM_OVERLAY", "GAMESCOPE_EXTERNAL_OVERLAY", "_NET_WM_WINDOW_OPACITY" };
+enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_COUNT };
+static const char *const ATOMS[A_COUNT] = { "GAMESCOPE_FOCUSED_APP_GFX", "STEAM_OVERLAY", "GAMESCOPE_EXTERNAL_OVERLAY", "_NET_WM_WINDOW_OPACITY",
+    "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK" };
 
 static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint32_t otherwise) {
     xcb_get_property_reply_t *r = x.get_property_reply(c, k, NULL);
@@ -36,6 +39,7 @@ static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint3
 /// Everything asked at once: one round trip to X for the windows' list, one for all of them.
 static uint32_t gamescope_look(xcb_connection_t *c, xcb_window_t root, const xcb_atom_t *a) {
     uint32_t focus = x_number(c, x.get_property(c, 0, root, a[A_FOCUS], XCB_ATOM_ANY, 0, 1), 0);
+    atomic_store(&app_hdr, x_number(c, x.get_property(c, 0, root, a[A_HDR], XCB_ATOM_ANY, 0, 1), 0) != 0);
     xcb_query_tree_reply_t *t = x.query_tree_reply(c, x.query_tree(c, root), NULL);
     if (!t) return 0;
     int n = x.query_tree_children_length(t), over = 0;
@@ -102,7 +106,7 @@ static void *gamescope_watch(void *arg) {
             free(e);
         }
     }
-    atomic_store(&alone_app, 0);
+    atomic_store(&alone_app, 0); atomic_store(&app_hdr, -1);
     x.disconnect(c);
     return NULL;
 }
