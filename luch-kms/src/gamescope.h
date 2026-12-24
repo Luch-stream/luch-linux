@@ -16,6 +16,10 @@ static _Atomic uint32_t alone_app;
 static _Atomic int app_hdr = -1;
 /// The brightness gamescope gives an SDR app's white on an HDR display, cd/m² (the "SDR content brightness" slider).
 static _Atomic uint32_t sdr_white = 203;
+/// Steam's colour settings gamescope bakes into an SDR app's picture there: the white point (0,0 none), how wide a gamut, and
+/// whether the white is adapted in plain XYZ (Bradford's cones otherwise).
+static struct { float white[2], wide; int xyz; } steam_colour = { { 0, 0 }, -1, 0 };
+static pthread_mutex_t steam_colour_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define XCB(X) X(connect) X(connection_has_error) X(disconnect) X(get_setup) X(setup_roots_iterator) X(intern_atom) \
     X(intern_atom_reply) X(get_property) X(get_property_reply) X(get_property_value) X(get_property_value_length) \
@@ -27,15 +31,23 @@ static struct {
 #undef X
 } x;
 
-enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_CURSOR, A_WHITE, A_COUNT };
+enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_CURSOR, A_WHITE, A_VIRTUAL, A_WIDE, A_ADAPT, A_COUNT };
 static const char *const ATOMS[A_COUNT] = { "GAMESCOPE_FOCUSED_APP_GFX", "STEAM_OVERLAY", "GAMESCOPE_EXTERNAL_OVERLAY", "_NET_WM_WINDOW_OPACITY",
-    "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK", "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK", "GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS" };
+    "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK", "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK", "GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS",
+    "GAMESCOPE_DISPLAY_VIRTUAL_WHITE", "GAMESCOPE_COLOR_SDR_GAMUT_WIDENESS", "GAMESCOPE_COLOR_CHROMATIC_ADAPTATION_MODE" };
 
 static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint32_t otherwise) {
     xcb_get_property_reply_t *r = x.get_property_reply(c, k, NULL);
     uint32_t v = r && r->format == 32 && x.get_property_value_length(r) >= 4 ? *(uint32_t *)x.get_property_value(r) : otherwise;
     free(r);
     return v;
+}
+
+/// `n` floats, which gamescope's settings carry as their bits; `v` stays as it is where the property is not set.
+static void x_floats(xcb_connection_t *c, xcb_window_t root, xcb_atom_t at, int n, float *v) {
+    xcb_get_property_reply_t *r = at ? x.get_property_reply(c, x.get_property(c, 0, root, at, XCB_ATOM_ANY, 0, n), NULL) : NULL;
+    if (r && r->format == 32 && x.get_property_value_length(r) >= 4 * n) memcpy(v, x.get_property_value(r), 4 * n);
+    free(r);
 }
 
 /// Everything asked at once: one round trip to X for the windows' list, one for all of them.
@@ -45,6 +57,12 @@ static uint32_t gamescope_look(xcb_connection_t *c, xcb_window_t root, const xcb
     uint32_t bits = x_number(c, x.get_property(c, 0, root, a[A_WHITE], XCB_ATOM_ANY, 0, 1), 0); float white;
     memcpy(&white, &bits, sizeof white);
     atomic_store(&sdr_white, white >= 20 && white <= 2000 ? (uint32_t)(white + 0.5f) : 203);
+    float virtual[2] = { 0, 0 }, wide = -1;
+    x_floats(c, root, a[A_VIRTUAL], 2, virtual); x_floats(c, root, a[A_WIDE], 1, &wide);
+    pthread_mutex_lock(&steam_colour_lock);
+    memcpy(steam_colour.white, virtual, sizeof virtual); steam_colour.wide = wide;
+    steam_colour.xyz = a[A_ADAPT] && x_number(c, x.get_property(c, 0, root, a[A_ADAPT], XCB_ATOM_ANY, 0, 1), 1) == 0;
+    pthread_mutex_unlock(&steam_colour_lock);
     // The pointer is gamescope's drawing, not the game's.
     int over = x_number(c, x.get_property(c, 0, root, a[A_CURSOR], XCB_ATOM_ANY, 0, 1), 0) != 0;
     xcb_query_tree_reply_t *t = x.query_tree_reply(c, x.query_tree(c, root), NULL);

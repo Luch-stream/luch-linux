@@ -407,6 +407,7 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   /* stream is (0: BT.709 SDR, 1: BT.2020 PQ), peak the HDR picture's brightest in units of 203 cd/m²,   */ \
                   /* white an SDR app's white where gamescope drew it in PQ (the same units), 0 when the app draws HDR.    */ \
                   "uniform int tf[6]; uniform int cur_tf; uniform int hdr; uniform float peak, white;\n" \
+                  "uniform mat3 plain, plain_back, vivid; uniform float most;\n" \
                   "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
@@ -419,12 +420,22 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "const mat3 TO709 = mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349, 1.118730);\n" \
                   /* Layer i's texel in the stream's colour. HDR to SDR as luchd's converted media (conv.c): highlights     */ \
                   /* rolled off (extended Reinhard on the brightest channel), into BT.709, a 2.4 gamma.                      */ \
+                  /* gamescope_colour.h: an SDR app's colour out of what gamescope made of it for an HDR display. How much of  */ \
+                  /* `vivid` it mixed in depends on the colour looked for: found by false position.                           */ \
+                  "float mixed(vec3 s) { s = max(s, 0.0); float t = max(s.r, max(s.g, s.b)), b = min(s.r, min(s.g, s.b));\n" \
+                  "  return t > 0.0 ? most * clamp(((t - b) / t - 0.7) / 0.3, 0.0, 1.0) : 0.0; }\n" \
+                  "vec3 undo(vec3 l) { vec3 s = plain_back * l; float g = mixed(s); if (g <= 0.0) return s;\n" \
+                  "  float lo = 0.0, hi = most, gl = g; s = inverse(plain * (1.0 - hi) + vivid * hi) * l; float gh = mixed(s) - hi;\n" \
+                  "  for (int i = 0; i < 2 && gh < 0.0; i++) { float z = (lo * gh - hi * gl) / (gh - gl);\n" \
+                  "    s = inverse(plain * (1.0 - z) + vivid * z) * l; float m = mixed(s) - z;\n" \
+                  "    if (m > 0.0) { lo = z; gl = m; gh *= 0.5; } else { hi = z; gh = m; gl *= 0.5; } }\n" \
+                  "  return s; }\n" \
                   "vec4 conv(vec4 k, int f, bool pre) { if (f == hdr) return k;\n" \
                   "  float a = pre ? max(k.a, 0.001) : 1.0; vec3 e = k.rgb / a, l;\n" \
                   "  if (f == 1) { vec3 p = pow(max(e, 0.0), vec3(1.0 / 78.84375));\n" \
                   "    l = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125)) * (10000.0 / 203.0); }\n" \
                   "  else l = f == 2 ? e * (80.0 / 203.0) : pow(max(e, 0.0), vec3(2.2));\n" \
-                  "  if (hdr == 0 && f == 1 && white > 0.0) return vec4(pow(clamp(TO709 * l / white, 0.0, 1.0), vec3(1.0 / 2.2)) * a, k.a);\n" \
+                  "  if (hdr == 0 && f == 1 && white > 0.0) return vec4(pow(clamp(undo(l / white), 0.0, 1.0), vec3(1.0 / 2.2)) * a, k.a);\n" \
                   "  if (hdr == 1) { vec3 p = pow(clamp(TO2020 * l * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n" \
                   "    e = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375)); }\n" \
                   "  else { float m = max(l.r, max(l.g, l.b)); if (m > 0.0) l *= (1.0 + m / (peak * peak)) / (1.0 + m);\n" \
@@ -883,6 +894,8 @@ static int unread_step(Unread *u, int64_t t, int on_screen, int shown) {
     return u->tries >= 30 && t - u->since > 3000000;
 }
 
+#include "gamescope_colour.h"
+
 /// The size of the picture `crtc` drives now; left as it was while the display is off.
 /// What gamescope told the display of a plane's pixels: VKCAP_PQ, VKCAP_SDR, -1 when it is not said.
 static int plane_tf(int fd, const Plane *q) {
@@ -893,7 +906,7 @@ static int plane_tf(int fd, const Plane *q) {
 
 /// Whether the display on `crtc` is driven in HDR10 (its connector's HDR_OUTPUT_METADATA says PQ), and the brightest it
 /// was told of (cd/m², 0 unknown).
-static int screen_pq(int fd, uint32_t crtc, uint32_t *nits) {
+static int screen_pq(int fd, uint32_t crtc, uint32_t *nits, Gamut *is) {
     int pq = 0;
     *nits = 0;
     drmModeRes *res = drmModeGetResources(fd);
@@ -911,6 +924,15 @@ static int screen_pq(int fd, uint32_t crtc, uint32_t *nits) {
         if (b && b->length >= sizeof(struct hdr_output_metadata)) {
             const struct hdr_output_metadata *m = b->data;
             pq = m->hdmi_metadata_type1.eotf == 2;
+            // Its own colours (gamescope sends the display's from its EDID), in units of 1/50000.
+            const struct hdr_metadata_infoframe *f = &m->hdmi_metadata_type1;
+            XY c[4]; int sane = 1;
+            for (int k = 0; k < 4; k++) {
+                c[k] = k < 3 ? (XY){ f->display_primaries[k].x / 50000.0, f->display_primaries[k].y / 50000.0 }
+                             : (XY){ f->white_point.x / 50000.0, f->white_point.y / 50000.0 };
+                sane &= c[k].x > .05 && c[k].x < .8 && c[k].y > .02 && c[k].y < .9;
+            }
+            if (sane) *is = (Gamut){ c[0], c[1], c[2], c[3] };
             *nits = m->hdmi_metadata_type1.max_cll ? m->hdmi_metadata_type1.max_cll : m->hdmi_metadata_type1.max_display_mastering_luminance;
         }
         drmModeFreePropertyBlob(b);
@@ -1316,7 +1338,10 @@ int luch_kms_main(int argc, char **argv) {
     long fail_after = fail_env && !strncmp(fail_env, "fail-after:", 11) ? atol(fail_env + 11) : 0;
     long direct = 0;
     uint32_t screen_nits = 0;
-    int pq_screen = screen_pq(card, crtc, &screen_nits);
+    Gamut screen_is = { { .64, .33 }, { .30, .60 }, { .15, .06 }, { .3127, .3290 } };
+    M3 sdr_plain, sdr_back, sdr_vivid; double sdr_most = 0;
+    int64_t sdr_at = 0;
+    int pq_screen = screen_pq(card, crtc, &screen_nits, &screen_is);
     Plane one = { .id = plane }; // the only plane read where the display turns it itself (compose 0)
     blend_props(card, &one);
     int one_tf = plane_tf(card, &one);
@@ -1367,7 +1392,7 @@ int luch_kms_main(int argc, char **argv) {
             fprintf(stderr, "luch-kms: %s\n", drawn ? "the game's frames" : "the screen's frames");
             for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "rot"), drawn ? 0 : turns); }
         }
-        if (t0 - screen_at > 1000000) { pq_screen = screen_pq(card, crtc, &screen_nits); one_tf = plane_tf(card, &one); screen_at = t0; }
+        if (t0 - screen_at > 1000000) { pq_screen = screen_pq(card, crtc, &screen_nits, &screen_is); one_tf = plane_tf(card, &one); screen_at = t0; }
         if (drawn) count = 0;
         else if (compose) {
             plane_buffers(card, crtc, planes, n_planes, fbs);
@@ -1456,6 +1481,13 @@ int luch_kms_main(int argc, char **argv) {
         float peak = fmaxf(nits / 203.0f, 1.0f);
         // An SDR app drawn in PQ (the pointer over it makes gamescope draw the whole screen itself) gets its own colours back.
         float white = !drawn && app == 0 ? atomic_load(&sdr_white) / 203.0f : 0.0f;
+        if (white > 0 && (!sdr_at || t0 - sdr_at > 1000000)) {
+            pthread_mutex_lock(&steam_colour_lock);
+            XY w = { steam_colour.white[0], steam_colour.white[1] }; double wide = steam_colour.wide; int xyz = steam_colour.xyz;
+            pthread_mutex_unlock(&steam_colour_lock);
+            gamescope_sdr(screen_is, w, xyz, wide, &sdr_plain, &sdr_vivid, &sdr_most);
+            sdr_back = m3_inv(sdr_plain); sdr_at = t0;
+        }
 
         AVFrame *f = av_frame_alloc();
         Target *t = NULL;
@@ -1490,6 +1522,15 @@ int luch_kms_main(int argc, char **argv) {
                 glUniform1i(glGetUniformLocation(progs[i], "hdr"), hdr);
                 glUniform1f(glGetUniformLocation(progs[i], "peak"), peak);
                 glUniform1f(glGetUniformLocation(progs[i], "white"), white);
+                if (white > 0) {
+                    float m[3][9];
+                    const M3 *from[3] = { &sdr_plain, &sdr_back, &sdr_vivid };
+                    for (int k = 0; k < 3; k++) for (int j = 0; j < 9; j++) m[k][j] = (float)from[k]->m[j / 3][j % 3];
+                    glUniformMatrix3fv(glGetUniformLocation(progs[i], "plain"), 1, GL_TRUE, m[0]);
+                    glUniformMatrix3fv(glGetUniformLocation(progs[i], "plain_back"), 1, GL_TRUE, m[1]);
+                    glUniformMatrix3fv(glGetUniformLocation(progs[i], "vivid"), 1, GL_TRUE, m[2]);
+                    glUniform1f(glGetUniformLocation(progs[i], "most"), (float)sdr_most);
+                }
                 glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
                 glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
             }
