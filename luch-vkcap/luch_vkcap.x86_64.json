@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_LUCH_capture_x86_64",
+    "type": "GLOBAL",
+    "api_version": "1.3.0",
+    "library_path": "libluch_vkcap.so",
+    "implementation_version": "1",
+    "description": "Luch: a game's frames to a TV as soon as they are drawn",
+    "functions": { "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion" },
+    "enable_environment": { "LUCH_VKCAPTURE": "1" },
+    "disable_environment": { "DISABLE_LUCH_VKCAPTURE": "1" }
+  }
+}

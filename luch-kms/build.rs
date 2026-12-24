@@ -25,4 +25,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kms.c");
     println!("cargo:rerun-if-changed=src/nvenc.h");
     println!("cargo:rerun-if-changed=src/cards.h");
+    println!("cargo:rerun-if-changed=src/game.h");
+    println!("cargo:rerun-if-changed=../luch-vkcap/vkcap.h");
 }
