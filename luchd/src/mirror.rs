@@ -821,6 +821,7 @@ async fn start_without_sound(
 /// start with its codec changed, and the picture's colour for it and the receiver of `welcome`: PROTOCOL.md 4,
 /// `video.color`, luch_proto::color), and the receiver's `ready` with the ports and key of the session it made anew. A
 /// receiver that refuses its sound gets the start again without it (start_without_sound), and `start` keeps that.
+#[allow(clippy::too_many_arguments)]
 async fn start_in(
     name: &str,
     codec: &'static str,
@@ -11779,6 +11780,7 @@ mod tests {
             &cmd,
             &mut events,
             false,
+            &super::COLOR,
         )
         .await
         .unwrap_err();

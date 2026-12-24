@@ -878,6 +878,7 @@ mod tests {
             n: usize,
         );
         fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_gamescope_sdr(rgb: *const f64, screen: *mut f64, back: *mut f64);
         fn luch_kms_firmware_fb(driver: *const std::ffi::c_char) -> std::ffi::c_int;
         fn luch_kms_encoder_refusal_as(
             render: *const std::ffi::c_char,
@@ -1142,5 +1143,21 @@ mod tests {
         assert_eq!(get("MESA_SHADER_CACHE_DISABLE"), Some("true"));
         assert_eq!(get("PATH"), None);
         assert_eq!(get("__GL_SHADER_DISK_CACHE_PATH"), None);
+    }
+
+    /// An SDR game under the pointer on an HDR display: gamescope's white is the display's own, cold; undone, the game's.
+    #[test]
+    fn gamescopes_colours_for_an_hdr_display_are_undone() {
+        for rgb in [[1.0, 1.0, 1.0], [0.2, 0.2, 0.2], [0.8, 0.46, 0.27]] {
+            let (mut screen, mut back) = ([0.0; 3], [0.0; 3]);
+            // SAFETY: three doubles each.
+            unsafe { luch_kms_gamescope_sdr(rgb.as_ptr(), screen.as_mut_ptr(), back.as_mut_ptr()) };
+            if rgb[0] == 1.0 {
+                assert!(screen[0] < 0.8 && screen[2] > 1.3, "{screen:?}");
+            }
+            for (a, b) in rgb.iter().zip(back) {
+                assert!((a - b).abs() < 1e-9, "{rgb:?} came back {back:?}");
+            }
+        }
     }
 }

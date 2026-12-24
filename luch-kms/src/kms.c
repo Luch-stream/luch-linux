@@ -1693,3 +1693,13 @@ int luch_kms_shaders_refusal(int n, char *why, size_t len) {
     eglTerminate(d);
     return r;
 }
+
+// What gamescope makes of an SDR app's `rgb` (linear) on an HDR display of a cool white, and that undone, for ordinary
+// colours (gamescope_colour.h; the vivid ones are the shader's to solve).
+void luch_kms_gamescope_sdr(const double rgb[3], double screen[3], double back[3]) {
+    const Gamut display = { { .6396, .3398 }, { .2998, .6904 }, { .1376, .0380 }, { .2822, .2968 } };
+    M3 plain, vivid; double most;
+    gamescope_sdr(display, (XY){ .29913, .31507 }, 0, .5, &plain, &vivid, &most);
+    m3_vec(plain, rgb, screen);
+    m3_vec(m3_inv(plain), screen, back);
+}
