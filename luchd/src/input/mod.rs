@@ -5,6 +5,7 @@ pub mod ask;
 pub mod inject;
 mod kwin;
 pub mod map;
+pub mod panel;
 pub mod portal;
 pub mod state;
 pub mod uinput;

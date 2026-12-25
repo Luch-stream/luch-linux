@@ -597,7 +597,17 @@ AudioWorklet); its id is new each visit, so only `DefaultAudioFormat` reaches it
 Whether a receiver's touch screen, keyboard, mouse and gamepads may control this computer without asking
 (PROTOCOL.md 4i, [input.md](input.md)): `ask` (default: a notification asks at its first use in a session, with
 allow once / always / don't allow) or `always` (what "Always allow" saves). Kept in `~/.config/luch/input`;
-`ask` takes an `always` back from the next session.
+`ask` takes an `always` back from the next session. A Luch row of `Devices` says it as `input`.
+
+### `InputQuestion(u seen) → s` / `AnswerInput(u question, s answer)`
+
+The same question for a panel that shows it itself, beside the notification: a Steam Deck's Game Mode has no
+notification server. `InputQuestion` waits until the open question is another than `seen` (0: none) and returns it,
+`{"question": 3, "name": "Laptop", "devices": ["mouse"]}`, or `{}` when it closed (answered, 60 s passed, the show
+ended); with no news it returns the same after 50 s, and the panel calls again (give the call a longer timeout). While a
+panel calls, a question no notification could show waits for it; without one it is a no at once. `AnswerInput` takes
+`once`, `always` or `no`, and fails when the question is closed.
+
 ### `SetPlayoutDelay(s id, u ms)`
 
 The playout delay for mirroring through Cast Streaming, 1 to 5000 ms: how long after capture a TV with Cast shows a
