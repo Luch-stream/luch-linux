@@ -2,7 +2,13 @@
 // the X display the game is on (gamescope has one for Steam and others for games), as gamescope itself takes them. A
 // thread keeps them current; the encode loop reads what is there and waits for nothing. Included by kms.c.
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include <xcb/xfixes.h>
+// The little of xcb/xfixes.h used here (the protocol's own layout), so building luch-kms needs no header more.
+typedef struct {
+    uint8_t type, pad0; uint16_t sequence; uint32_t length;
+    int16_t x, y; uint16_t width, height, xhot, yhot; uint32_t serial; uint8_t pad1[8];
+} FixesImage;
+typedef struct { unsigned int sequence; } FixesCookie;
+enum { FIXES_CURSOR_NOTIFY = 1, FIXES_DISPLAY_CURSOR = 1 };
 
 #define POINTER_MOST 256 // a side of its picture
 
@@ -17,21 +23,26 @@ static struct {
 static pthread_mutex_t pointer_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define XPOINTER(X) X(query_pointer) X(query_pointer_reply) X(get_geometry) X(get_geometry_reply) X(get_file_descriptor) \
-    X(get_extension_data) X(xfixes_query_version) X(xfixes_query_version_reply) X(xfixes_select_cursor_input) \
-    X(xfixes_get_cursor_image) X(xfixes_get_cursor_image_reply) X(xfixes_get_cursor_image_cursor_image)
+    X(get_extension_data)
 static struct {
 #define X(n) __typeof__(xcb_##n) *n;
     XPOINTER(X)
 #undef X
     xcb_extension_t *xfixes_id;
+    FixesCookie (*fixes_version)(xcb_connection_t *, uint32_t, uint32_t);
+    void *(*fixes_version_reply)(xcb_connection_t *, FixesCookie, xcb_generic_error_t **);
+    xcb_void_cookie_t (*fixes_select)(xcb_connection_t *, xcb_window_t, uint32_t);
+    FixesCookie (*fixes_image)(xcb_connection_t *);
+    FixesImage *(*fixes_image_reply)(xcb_connection_t *, FixesCookie, xcb_generic_error_t **);
+    uint32_t *(*fixes_image_pixels)(const FixesImage *);
 } xp;
 
 static void pointer_picture(xcb_connection_t *c) {
-    xcb_xfixes_get_cursor_image_reply_t *r = xp.xfixes_get_cursor_image_reply(c, xp.xfixes_get_cursor_image(c), NULL);
+    FixesImage *r = xp.fixes_image_reply(c, xp.fixes_image(c), NULL);
     if (!r) return;
     pthread_mutex_lock(&pointer_lock);
     if (r->width && r->height && r->width <= POINTER_MOST && r->height <= POINTER_MOST) {
-        memcpy(pointer.px, xp.xfixes_get_cursor_image_cursor_image(r), (size_t)r->width * r->height * 4);
+        memcpy(pointer.px, xp.fixes_image_pixels(r), (size_t)r->width * r->height * 4);
         pointer.w = r->width; pointer.h = r->height; pointer.hx = r->xhot; pointer.hy = r->yhot;
     } else pointer.w = pointer.h = 0;
     pointer.serial++;
@@ -46,10 +57,10 @@ static void pointer_follow(xcb_connection_t *c, uint32_t display) {
     xcb_atom_t seen = a ? a->atom : 0;
     free(a);
     if (!ext || !ext->present || !seen) return;
-    free(xp.xfixes_query_version_reply(c, xp.xfixes_query_version(c, 4, 0), NULL));
+    free(xp.fixes_version_reply(c, xp.fixes_version(c, 4, 0), NULL));
     const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
     x.change_window_attributes(c, root, XCB_CW_EVENT_MASK, &mask);
-    xp.xfixes_select_cursor_input(c, root, XCB_XFIXES_CURSOR_NOTIFY_MASK_DISPLAY_CURSOR);
+    xp.fixes_select(c, root, FIXES_DISPLAY_CURSOR);
     pointer_picture(c);
     int look = 1, visible = 0;
     int64_t measured = 0;
@@ -88,7 +99,7 @@ static void pointer_follow(xcb_connection_t *c, uint32_t display) {
         for (; e; e = x.poll_for_event(c)) {
             int type = e->response_type & 0x7f;
             if (type == XCB_PROPERTY_NOTIFY) look |= ((xcb_property_notify_event_t *)e)->atom == seen;
-            else picture |= type == ext->first_event + XCB_XFIXES_CURSOR_NOTIFY;
+            else picture |= type == ext->first_event + FIXES_CURSOR_NOTIFY;
             free(e);
         }
         if (picture) pointer_picture(c);
@@ -115,10 +126,13 @@ static void *pointer_watch(void *arg) {
 static int pointer_start(uid_t uid) {
     void *lib = x.connect ? dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL) : NULL, *fixes = lib ? dlopen("libxcb-xfixes.so.0", RTLD_NOW | RTLD_LOCAL) : NULL;
     if (!fixes || !x.poll_for_event) return 0;
-#define X(n) xp.n = (__typeof__(xp.n))dlsym(strncmp(#n, "xfixes", 6) ? lib : fixes, "xcb_" #n); if (!xp.n) return 0;
+#define X(n) if (!(xp.n = (__typeof__(xp.n))dlsym(lib, "xcb_" #n))) return 0;
     XPOINTER(X)
 #undef X
-    if (!(xp.xfixes_id = dlsym(fixes, "xcb_xfixes_id"))) return 0;
+#define F(field, name) if (!(xp.field = (__typeof__(xp.field))dlsym(fixes, "xcb_xfixes_" name))) return 0;
+    F(xfixes_id, "id") F(fixes_version, "query_version") F(fixes_version_reply, "query_version_reply") F(fixes_select, "select_cursor_input")
+    F(fixes_image, "get_cursor_image") F(fixes_image_reply, "get_cursor_image_reply") F(fixes_image_pixels, "get_cursor_image_cursor_image")
+#undef F
     pthread_t t;
     if (pthread_create(&t, NULL, pointer_watch, (void *)(uintptr_t)uid)) return 0;
     pthread_detach(t);
