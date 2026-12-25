@@ -1075,6 +1075,8 @@ impl Luch {
         height: u32,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
+        // When the show was asked for: what a slow start waited for is told from here.
+        eprintln!("[luchd] mirror {id}: asked for ({source})");
         let unusable = mirror::kms_unusable();
         let source = match without_kms(
             &source,
