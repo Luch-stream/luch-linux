@@ -576,6 +576,17 @@ mod tests {
             force: std::ffi::c_int,
         ) -> std::ffi::c_int;
         fn luch_kms_paced(p: *mut Pace, taken: i64, sent: i64);
+        fn luch_kms_same_screen(field: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    /// A still screen is no change whatever lies in the structs' padding (Steam's menu over a game went out 140 times
+    /// a second), and each thing read of a plane or the cursor is one.
+    #[test]
+    fn padding_is_no_change() {
+        assert_eq!(unsafe { luch_kms_same_screen(0) }, 1);
+        for field in (1..=14).chain(21..=25) {
+            assert_eq!(unsafe { luch_kms_same_screen(field) }, 0, "field {field}");
+        }
     }
 
     /// kms.c's LuchPace.
