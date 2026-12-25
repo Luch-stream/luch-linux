@@ -967,6 +967,19 @@ static Cursor read_cursor(int fd, const PlaneProps *pp) {
     return c;
 }
 
+// Whether two readings of the screen show the same. Field by field, not memcmp: the structs have padding, the compiler
+// leaves it as it was on the stack, and a still screen then "changed" at every look (140 pictures a second of a 60 Hz one).
+static int same_cursor(const Cursor *a, const Cursor *b) {
+    return a->fb == b->fb && a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
+}
+static int same_layers(const Layer *a, const Layer *b) { // MAX_LAYERS of each, zeros after the last
+    for (int i = 0; i < MAX_LAYERS; i++, a++, b++)
+        if (a->fb != b->fb || a->plane != b->plane || a->x != b->x || a->y != b->y || a->w != b->w || a->h != b->h ||
+            a->sx != b->sx || a->sy != b->sy || a->sw != b->sw || a->sh != b->sh || a->alpha != b->alpha ||
+            a->mode != b->mode || a->tf != b->tf || a->rot != b->rot) return 0;
+    return 1;
+}
+
 /// How the picture lies in the plane's buffer: 0 upright, 1 on its side with its right edge up, 2 upside down, 3 with its
 /// left edge up. A panel mounted sideways (the Steam Deck's: "panel orientation" Right Side Up) is driven in its own
 /// portrait mode; a compositor that turns the desktop itself (KWin) hands the plane a buffer with the picture on its side.
@@ -1426,7 +1439,7 @@ int luch_kms_main(int argc, char **argv) {
         }
         // A moving hardware cursor flips no plane, so it counts as a change too.
         Cursor cur = cursor_plane && !drawn ? read_cursor(card, &cpp) : (Cursor){0};
-        int changed = memcmp(&cur, &last_cur, sizeof cur) != 0 || memcmp(layers, last_layers, sizeof layers) != 0;
+        int changed = !same_cursor(&cur, &last_cur) || !same_layers(layers, last_layers);
         if (!count && !drawn) unread_step(&unread, t0, 0, 0); // the screen is off: nothing failed to import
         if (!drawn && (!count || !luch_kms_pace(&pace, t0, changed, force_idr))) continue;
         memcpy(last_layers, layers, sizeof layers); last_cur = cur;
@@ -1674,6 +1687,24 @@ int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, cha
 }
 
 // ---------- for the tests ----------
+
+// Two readings of the same screen whose padding differs, then with field `field` (0: none) of the second plane changed,
+// or of the cursor from 20 on: whether they count as the same.
+int luch_kms_same_screen(int field) {
+    Layer l[2][MAX_LAYERS]; Cursor c[2];
+    for (int k = 0; k < 2; k++) {
+        memset(l[k], k ? 0xaa : 0x55, sizeof l[k]); memset(&c[k], k ? 0xaa : 0x55, sizeof c[k]);
+        for (int i = 0; i < MAX_LAYERS; i++) {
+            Layer *q = &l[k][i]; int n = k && i == 1 ? field : 0;
+            q->fb = 7 + (n == 1); q->plane = i + (n == 2); q->x = n == 3; q->y = n == 4; q->w = 1280 + (n == 5);
+            q->h = 800 + (n == 6); q->sx = n == 7; q->sy = n == 8; q->sw = 9 + (n == 9); q->sh = 9 + (n == 10);
+            q->alpha = 0xffff - (n == 11); q->mode = n == 12; q->tf = -1 + (n == 13); q->rot = 1 + (n == 14);
+        }
+        int n = k ? field - 20 : 0;
+        c[k].fb = 3 + (n == 1); c[k].x = n == 2; c[k].y = n == 3; c[k].w = 64 + (n == 4); c[k].h = 64 + (n == 5);
+    }
+    return same_cursor(&c[0], &c[1]) && same_layers(l[0], l[1]);
+}
 
 // The attributes egl_import gives eglCreateImage (EGL_NONE last) in `out` (room for `cap`, at least 64); returns
 // how many.
