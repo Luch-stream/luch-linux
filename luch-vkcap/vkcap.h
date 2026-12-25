@@ -16,7 +16,8 @@ typedef struct {
     uint64_t gen;               // of the buffers: a RELEASE or FRAME of older ones is dropped
     uint32_t app;               // BUFS: the game's Steam id (SteamAppId), 0 unknown
     uint32_t colour;            // BUFS: VKCAP_SDR, VKCAP_PQ or VKCAP_LINEAR
-    uint32_t nits, spare;       // FRAME: an HDR game's brightest (vkSetHdrMetadataEXT), 0 unknown
+    uint32_t nits;              // FRAME: an HDR game's brightest (vkSetHdrMetadataEXT), 0 unknown
+    uint32_t display;           // BUFS: the X display the game is on, plus one; 0 unknown (an older layer)
     int64_t present_ns;         // FRAME: CLOCK_MONOTONIC at vkQueuePresentKHR; its sync file in SCM_RIGHTS
 } VkcapMsg;
 #endif

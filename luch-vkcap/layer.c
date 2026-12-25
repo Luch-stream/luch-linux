@@ -234,6 +234,8 @@ static VkSemaphore capture(Dev *d, Swap *s, VkQueue q, const VkPresentInfoKHR *p
         VkcapMsg m = { .type = VKCAP_BUFS, .w = s->w, .h = s->h_px, .fourcc = fourcc_of(s->format), .count = VKCAP_BUFFERS, .modifier = s->modifier, .gen = s->gen, .colour = s->colour };
         const char *app = getenv("SteamAppId");
         m.app = app ? strtoul(app, NULL, 10) : 0;
+        const char *on = getenv("DISPLAY"); // ":1", where the game's pointer is
+        if (on && on[0] == ':' && on[1] >= '0' && on[1] <= '9') m.display = strtoul(on + 1, NULL, 10) + 1;
         int fds[VKCAP_BUFFERS];
         for (int i = 0; i < VKCAP_BUFFERS; i++) { fds[i] = s->buf[i].fd; m.offset[i] = s->offset[i]; m.pitch[i] = s->pitch[i]; s->buf[i].taken = 0; }
         if (say(&m, fds, VKCAP_BUFFERS)) return 0;

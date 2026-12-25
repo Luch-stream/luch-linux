@@ -1,5 +1,5 @@
 // What gamescope has on the screen: the game alone, or something over it (Steam's menu, a notification, the performance
-// overlay, the pointer). By gamescope's own rule: it draws those windows while their opacity is not 0, and names the focused app on
+// overlay). By gamescope's own rule: it draws those windows while their opacity is not 0, and names the focused app on
 // its first X display's root window. A thread waits for the changes, so nothing is asked while nothing changes.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <dlfcn.h>
@@ -10,8 +10,15 @@
 
 #define STEAM_APP 769 // Steam's own interface
 
-/// The app whose picture alone is on the screen, 0 for none: another one, Steam, something over it, or no gamescope.
+/// The app whose picture alone is on the screen, 0 for none: another one, Steam, something over it, or no gamescope. The
+/// pointer is told apart (steam_pointer, and pointer.h for the game's own X display).
 static _Atomic uint32_t alone_app;
+/// The app in focus, whatever lies over it, and its window; 0 for none.
+static _Atomic uint32_t focused_app, focused_window;
+/// The X display that window is on, plus one; 0 unknown. And how gamescope fits a window to the screen: 0, its own choice.
+static _Atomic uint32_t focused_display, scaler;
+/// Whether the pointer shows on Steam's own X display.
+static _Atomic int steam_pointer;
 /// Whether the focused app draws in HDR, -1 while no gamescope says.
 static _Atomic int app_hdr = -1;
 /// The brightness gamescope gives an SDR app's white on an HDR display, cd/m² (the "SDR content brightness" slider).
@@ -31,10 +38,11 @@ static struct {
 #undef X
 } x;
 
-enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_CURSOR, A_WHITE, A_VIRTUAL, A_WIDE, A_ADAPT, A_COUNT };
+enum { A_FOCUS, A_OVERLAY, A_EXTERNAL, A_OPACITY, A_HDR, A_CURSOR, A_WHITE, A_VIRTUAL, A_WIDE, A_ADAPT, A_WINDOW, A_DISPLAY, A_SCALER, A_COUNT };
 static const char *const ATOMS[A_COUNT] = { "GAMESCOPE_FOCUSED_APP_GFX", "STEAM_OVERLAY", "GAMESCOPE_EXTERNAL_OVERLAY", "_NET_WM_WINDOW_OPACITY",
     "GAMESCOPE_COLOR_APP_WANTS_HDR_FEEDBACK", "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK", "GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS",
-    "GAMESCOPE_DISPLAY_VIRTUAL_WHITE", "GAMESCOPE_COLOR_SDR_GAMUT_WIDENESS", "GAMESCOPE_COLOR_CHROMATIC_ADAPTATION_MODE" };
+    "GAMESCOPE_DISPLAY_VIRTUAL_WHITE", "GAMESCOPE_COLOR_SDR_GAMUT_WIDENESS", "GAMESCOPE_COLOR_CHROMATIC_ADAPTATION_MODE",
+    "GAMESCOPE_FOCUSED_WINDOW", "GAMESCOPE_FOCUS_DISPLAY", "GAMESCOPE_NEW_SCALING_SCALER" };
 
 static uint32_t x_number(xcb_connection_t *c, xcb_get_property_cookie_t k, uint32_t otherwise) {
     xcb_get_property_reply_t *r = x.get_property_reply(c, k, NULL);
@@ -63,8 +71,14 @@ static uint32_t gamescope_look(xcb_connection_t *c, xcb_window_t root, const xcb
     memcpy(steam_colour.white, virtual, sizeof virtual); steam_colour.wide = wide;
     steam_colour.xyz = a[A_ADAPT] && x_number(c, x.get_property(c, 0, root, a[A_ADAPT], XCB_ATOM_ANY, 0, 1), 1) == 0;
     pthread_mutex_unlock(&steam_colour_lock);
-    // The pointer is gamescope's drawing, not the game's.
-    int over = x_number(c, x.get_property(c, 0, root, a[A_CURSOR], XCB_ATOM_ANY, 0, 1), 0) != 0;
+    atomic_store(&steam_pointer, x_number(c, x.get_property(c, 0, root, a[A_CURSOR], XCB_ATOM_ANY, 0, 1), 0) != 0);
+    atomic_store(&focused_app, focus);
+    atomic_store(&focused_window, x_number(c, x.get_property(c, 0, root, a[A_WINDOW], XCB_ATOM_ANY, 0, 1), 0));
+    // ":1" in the bytes of a number.
+    uint32_t on = x_number(c, x.get_property(c, 0, root, a[A_DISPLAY], XCB_ATOM_ANY, 0, 1), 0), digit = on >> 8 & 0xff;
+    atomic_store(&focused_display, (on & 0xff) == ':' && digit >= '0' && digit <= '9' && !(on >> 16 & 0xff) ? digit - '0' + 1 : 0);
+    atomic_store(&scaler, x_number(c, x.get_property(c, 0, root, a[A_SCALER], XCB_ATOM_ANY, 0, 1), 0));
+    int over = 0;
     xcb_query_tree_reply_t *t = x.query_tree_reply(c, x.query_tree(c, root), NULL);
     if (!t) return 0;
     int n = x.query_tree_children_length(t);
@@ -131,7 +145,7 @@ static void *gamescope_watch(void *arg) {
             free(e);
         }
     }
-    atomic_store(&alone_app, 0); atomic_store(&app_hdr, -1);
+    atomic_store(&alone_app, 0); atomic_store(&focused_app, 0); atomic_store(&app_hdr, -1);
     x.disconnect(c);
     return NULL;
 }

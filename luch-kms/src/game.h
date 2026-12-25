@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../luch-vkcap/vkcap.h"
 #include "gamescope.h"
+#include "layout.h"
+#include "pointer.h"
 #include <linux/sync_file.h>
 #include <stddef.h>
 #include <sys/ioctl.h>
@@ -63,6 +65,7 @@ static void game_buffers(Game *g, EGLDisplay d, const VkcapMsg *m, int *fds, int
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         img_to_tex(GL_TEXTURE_EXTERNAL_OES, img);
     }
+    atomic_store(&layer_display, m->display);
     g->gen = m->gen; g->app = m->app; g->colour = m->colour; g->nits = 0;
     fprintf(stderr, "luch-kms: frames from the game itself (app %u), %ux%u, %s, modifier 0x%llx\n", m->app, m->w, m->h, m->colour ? "HDR" : "SDR", (unsigned long long)m->modifier);
 }
@@ -104,8 +107,10 @@ static void game_hear(Game *g, EGLDisplay d, int64_t now) {
 /// LUCH_KMS_GAMES_ALWAYS=1: whatever is on the screen, and never the screen itself, for a test.
 static int game_live(const Game *g, int64_t now) {
     uint32_t alone = atomic_load(&alone_app);
+    // A pointer we can draw over the game's frame ourselves (pointer.h) takes nothing from it.
+    int bare = pointer_ours() || !atomic_load(&steam_pointer);
     return g->fd >= 0 && g->gen && g->seen_at && now - g->seen_at < 250000 &&
-           (g->always || (alone && (!g->app || g->app == alone)));
+           (g->always || (alone && bare && (!g->app || g->app == alone)));
 }
 
 /// The picture to send now as the encoder's own surface, when it is of the encoder's size.

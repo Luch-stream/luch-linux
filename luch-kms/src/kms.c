@@ -711,9 +711,9 @@ static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
 
 /// A plane that may show part of the screen, with the ids of the properties read for every frame.
 // z: stands in for zpos on a plane without it; none, coverage: those values of "pixel blend mode".
-typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos, alpha, blend, tf; uint64_t z, none, coverage, tf_pq; } Plane; // tf: AMD_PLANE_DEGAMMA_TF, where there is one, and its value for PQ
+typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos, alpha, blend, tf, rot; uint64_t z, none, coverage, tf_pq; } Plane; // tf: AMD_PLANE_DEGAMMA_TF, where there is one, and its value for PQ
 /// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
-typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; uint32_t alpha, mode; int tf; } Layer; // plane: index in the list
+typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; uint32_t alpha, mode; int tf; uint64_t rot; } Layer; // plane: index in the list; rot: DRM_MODE_ROTATE_*
 
 /// The ids of a plane's "alpha" and "pixel blend mode" (0 without them) and the values the modes are told by.
 static void blend_props(int fd, Plane *q) {
@@ -756,7 +756,8 @@ static int screen_planes(int fd, uint32_t crtc, Plane *out, int *rotated) {
             if (!q.zpos) q.z = type == DRM_PLANE_TYPE_PRIMARY ? 0 : 1;
             blend_props(fd, &q);
             // bit 0 of "rotation" is rotate-0.
-            if (p->crtc_id == crtc && (prop_by_name(fd, q.id, "rotation", NULL) & ~1ull)) *rotated = 1;
+            if (p->crtc_id == crtc && (prop_by_name(fd, q.id, "rotation", &q.rot) & ~1ull)) *rotated = 1;
+            else if (!q.rot) prop_by_name(fd, q.id, "rotation", &q.rot);
             int at = n++;
             while (at > 0 && out[at - 1].z > q.z) { out[at] = out[at - 1]; at--; }
             out[at] = q;
@@ -788,6 +789,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
         Layer l; memset(&l, 0, sizeof l);
         l.plane = i;
         l.tf = -1; // not said: the screen's own
+        l.rot = DRM_MODE_ROTATE_0;
         l.alpha = 0xffff; // opaque, premultiplied: a plane without these properties
         uint32_t on = 0;
         uint64_t lz = q->z;
@@ -798,6 +800,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
             else if (id == q->zpos) lz = v;
             else if (id == q->alpha) l.alpha = (uint32_t)v;
             else if (q->tf && id == q->tf) l.tf = v == q->tf_pq ? VKCAP_PQ : v ? VKCAP_SDR : -1;
+            else if (q->rot && id == q->rot) l.rot = v;
             else if (id == q->blend) l.mode = v == q->coverage ? 1 : v == q->none ? 2 : 0;
             else if (id == q->x) l.x = (int64_t)v; // CRTC_X/Y are signed
             else if (id == q->y) l.y = (int64_t)v;
@@ -1320,9 +1323,9 @@ int luch_kms_main(int argc, char **argv) {
     int rotated = 0, n_planes = screen_planes(card, crtc, planes, &rotated);
     int screen_w = 0, screen_h = 0;
     read_mode(card, crtc, &screen_w, &screen_h);
-    // A display that turns a plane itself (a Steam Deck's) would need the same turning here for each plane: there, the
-    // one plane as before.
-    int compose = !rotated && n_planes > 0 && screen_w > 0;
+    // Planes the display turns itself (a Steam Deck's panel) are turned back one by one (layout.h).
+    int compose = n_planes > 0 && screen_w > 0;
+    (void)rotated;
 
     AVPacket *pkt = av_packet_alloc();
     Layer layers[MAX_LAYERS], last_layers[MAX_LAYERS];
@@ -1364,6 +1367,9 @@ int luch_kms_main(int argc, char **argv) {
     uid_t games_of = uid_env ? (uid_t)atoi(uid_env) : getuid();
     game_listen(&game, games_of);
     gamescope_start(games_of);
+    pointer_start(games_of);
+    float hand[4] = {0}, last_hand[4] = {0}; // the pointer's rectangle on the game's frame, now and on the last picture
+    Rect view = {0}; uint32_t view_of = 0;    // the game's part of a panel, and the game
     signal(SIGPIPE, SIG_IGN);
 
     for (;;) {
@@ -1380,10 +1386,17 @@ int luch_kms_main(int argc, char **argv) {
         VASurfaceID as_is = VA_INVALID_ID;
         game_hear(&game, egl, t0);
         Source *drawn = NULL; // the game's own picture, ahead of the screen
+        int hand_on = 0; GLuint hand_tex = 0;
         if (game_live(&game, t0)) {
-            if (!luch_kms_pace(&pace, t0, game.next >= 0, force_idr)) continue;
+            // The pointer over it, drawn here: along with the game's frames, or by itself while the game is quiet.
+            hand_on = pointer_take(egl, hand, NULL);
+            if (!hand_on) memset(hand, 0, sizeof hand);
+            int moved = memcmp(hand, last_hand, sizeof hand) != 0 && pointer_due(t0, game.seen_at, pace.last_out, 1000000 / FPS);
+            if (!luch_kms_pace(&pace, t0, game.next >= 0 || moved, force_idr)) continue;
+            if (hand_on) hand_on = pointer_take(egl, hand, &hand_tex);
+            memcpy(last_hand, hand, sizeof hand);
             // The encoder converts it itself where it can, without our shader: not turned, nothing over it, its size.
-            if (!software && !efc.refused && game_surface(&game, W, H) != VA_INVALID_ID) as_is = game_surface(&game, W, H);
+            if (!hand_on && !software && !efc.refused && game_surface(&game, W, H) != VA_INVALID_ID) as_is = game_surface(&game, W, H);
             drawn = game_take(&game, as_is == VA_INVALID_ID ? egl : EGL_NO_DISPLAY, &present);
         }
         if (game.always && !drawn) continue; // a test takes nothing of the screen
@@ -1422,6 +1435,13 @@ int luch_kms_main(int argc, char **argv) {
         Source *sources[MAX_LAYERS];
         float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS], how[2 * MAX_LAYERS];
         GLint tf[MAX_LAYERS]; int hdr_pixels = 0;
+        // How the display turns its planes: all alike, or only the bottom one is taken.
+        uint64_t turned[MAX_LAYERS]; for (int i = 0; i < count; i++) turned[i] = layers[i].rot;
+        uint64_t spin = compose && count ? common_turn(turned, count) : DRM_MODE_ROTATE_0;
+        if (!spin) { count = 1; spin = common_turn(turned, 1); if (!spin) spin = DRM_MODE_ROTATE_0; }
+        const int lying = spin == DRM_MODE_ROTATE_90 || spin == DRM_MODE_ROTATE_270;
+        const int uw = lying ? screen_h : screen_w, uh = lying ? screen_w : screen_h; // the screen, upright
+        Rect base = {0};
         for (int i = 0; i < count; i++) {
             int w = 0, h = 0;
             Source *s = source_for(&plane_cache[layers[i].plane], egl, card, layers[i].fb, &w, &h);
@@ -1429,7 +1449,14 @@ int luch_kms_main(int argc, char **argv) {
             const Layer *l = &layers[i];
             float where[4] = {0.0f, 0.0f, 1.0f, 1.0f}, part[4] = {0.0f, 0.0f, 1.0f, 1.0f};
             float opacity = 1.0f, mode = 0.0f;
-            if (compose) {
+            if (compose && spin != DRM_MODE_ROTATE_0) {
+                Rect r = upright_rect(spin, screen_w, screen_h, (Rect){ l->x, l->y, l->w, l->h });
+                panel_place(i, r, uw, uh, where);
+                if (!i) base = r;
+                part[0] = l->sx / 65536.0f / w; part[1] = l->sy / 65536.0f / h;
+                part[2] = l->sw / 65536.0f / w; part[3] = l->sh / 65536.0f / h;
+                opacity = l->alpha / 65535.0f; mode = l->mode;
+            } else if (compose) {
                 where[0] = (float)l->x / sw; where[1] = (float)l->y / sh;
                 where[2] = (float)l->w / sw; where[3] = (float)l->h / sh;
                 part[0] = l->sx / 65536.0f / w; part[1] = l->sy / 65536.0f / h;
@@ -1452,6 +1479,24 @@ int luch_kms_main(int argc, char **argv) {
             memcpy(dst, whole, sizeof whole); memcpy(area, whole, sizeof whole); how[0] = 1.0f; how[1] = 0.0f;
             tf[shown] = game.colour; hdr_pixels = game.colour != VKCAP_SDR;
             sources[shown++] = drawn; sw = drawn->w; sh = drawn->h;
+        }
+        if (shown && base.w > 0) {
+            // A panel's picture is the game's part of it (panel_place). When gamescope draws the whole screen itself (one
+            // plane, nothing told of its colours: the pointer shown), the game lies in it with its bars: the same part.
+            uint32_t app = atomic_load(&focused_app);
+            int whole_screen = base.x == 0 && base.y == 0 && base.w == uw && base.h == uh;
+            if (!(shown == 1 && whole_screen && layers[0].tf < 0)) { view = base; view_of = app; }
+            else if (app && app == atomic_load(&alone_app)) {
+                Rect part = view;
+                if (!(view.w > 0 && view_of == app)) { // not seen on its own plane yet: as gamescope fits its window
+                    int w, h; pointer_window(&w, &h);
+                    part = atomic_load(&scaler) ? base : fitted(w, h, uw, uh);
+                }
+                area[0] += area[2] * part.x / uw; area[1] += area[3] * part.y / uh;
+                area[2] *= (float)part.w / uw; area[3] *= (float)part.h / uh;
+                base = part;
+            }
+            sw = (int)base.w; sh = (int)base.h;
         }
         if (!shown) {
             if (unread_step(&unread, t0, 1, 0))
@@ -1508,9 +1553,12 @@ int luch_kms_main(int argc, char **argv) {
             for (int i = 0; i < shown; i++) {
                 glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
             }
-            if (cs) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
+            if (cs || hand_on) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, hand_on ? hand_tex : cs->tex); }
             // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
+            Rect cr = upright_rect(spin, screen_w, screen_h, (Rect){ cur.x, cur.y, cur.w ? cur.w : cw, cur.h ? cur.h : ch });
             float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
+            if (spin != DRM_MODE_ROTATE_0) panel_place(1, cr, uw, uh, rect);
+            if (hand_on) memcpy(rect, hand, sizeof rect);
             for (int i = 0; i < 2; i++) {
                 glUseProgram(progs[i]);
                 glUniform1i(glGetUniformLocation(progs[i], "layers"), shown);
@@ -1518,7 +1566,7 @@ int luch_kms_main(int argc, char **argv) {
                 glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
                 glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
                 glUniform1iv(glGetUniformLocation(progs[i], "tf[0]"), shown, tf);
-                glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR);
+                glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), !hand_on && pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR);
                 glUniform1i(glGetUniformLocation(progs[i], "hdr"), hdr);
                 glUniform1f(glGetUniformLocation(progs[i], "peak"), peak);
                 glUniform1f(glGetUniformLocation(progs[i], "white"), white);
@@ -1531,7 +1579,7 @@ int luch_kms_main(int argc, char **argv) {
                     glUniformMatrix3fv(glGetUniformLocation(progs[i], "vivid"), 1, GL_TRUE, m[2]);
                     glUniform1f(glGetUniformLocation(progs[i], "most"), (float)sdr_most);
                 }
-                glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
+                glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs || hand_on);
                 glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
             }
             // Scale the source into the encoded frame. LUCH_ASPECT: "fit" (default) keeps the aspect ratio and adds black bars
@@ -1702,4 +1750,23 @@ void luch_kms_gamescope_sdr(const double rgb[3], double screen[3], double back[3
     gamescope_sdr(display, (XY){ .29913, .31507 }, 0, .5, &plain, &vivid, &most);
     m3_vec(plain, rgb, screen);
     m3_vec(m3_inv(plain), screen, back);
+}
+
+// The upright place of a plane KMS turns, on a panel's picture (layout.h); `i`: its index, the bottom one 0.
+void luch_kms_panel_place(uint64_t rot, int sw, int sh, const int64_t r[4], int i, int64_t up[4], float out[4]) {
+    Rect u = upright_rect(rot, sw, sh, (Rect){ r[0], r[1], r[2], r[3] });
+    int lying = rot == DRM_MODE_ROTATE_90 || rot == DRM_MODE_ROTATE_270;
+    up[0] = u.x; up[1] = u.y; up[2] = u.w; up[3] = u.h;
+    panel_place(i, u, lying ? sh : sw, lying ? sw : sh, out);
+}
+uint64_t luch_kms_common_turn(const uint64_t *rot, int n) { return common_turn(rot, n); }
+void luch_kms_pointer_rect(float x, float y, int hx, int hy, int w, int h, float ww, float wh, float out[4]) {
+    pointer_rect(x, y, hx, hy, w, h, ww, wh, out);
+}
+int luch_kms_pointer_due(int64_t now, int64_t game_frame, int64_t last_out, int64_t slot) {
+    return pointer_due(now, game_frame, last_out, slot);
+}
+void luch_kms_fitted(int w, int h, int uw, int uh, int64_t out[4]) {
+    Rect r = fitted(w, h, uw, uh);
+    out[0] = r.x; out[1] = r.y; out[2] = r.w; out[3] = r.h;
 }

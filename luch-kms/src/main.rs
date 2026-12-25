@@ -878,6 +878,34 @@ mod tests {
             n: usize,
         );
         fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_panel_place(
+            rot: u64,
+            sw: std::ffi::c_int,
+            sh: std::ffi::c_int,
+            r: *const i64,
+            i: std::ffi::c_int,
+            up: *mut i64,
+            out: *mut f32,
+        );
+        fn luch_kms_fitted(w: i32, h: i32, uw: i32, uh: i32, out: *mut i64);
+        fn luch_kms_common_turn(rot: *const u64, n: std::ffi::c_int) -> u64;
+        fn luch_kms_pointer_rect(
+            x: f32,
+            y: f32,
+            hx: std::ffi::c_int,
+            hy: std::ffi::c_int,
+            w: std::ffi::c_int,
+            h: std::ffi::c_int,
+            ww: f32,
+            wh: f32,
+            out: *mut f32,
+        );
+        fn luch_kms_pointer_due(
+            now: i64,
+            game_frame: i64,
+            last_out: i64,
+            slot: i64,
+        ) -> std::ffi::c_int;
         fn luch_kms_gamescope_sdr(rgb: *const f64, screen: *mut f64, back: *mut f64);
         fn luch_kms_firmware_fb(driver: *const std::ffi::c_char) -> std::ffi::c_int;
         fn luch_kms_encoder_refusal_as(
@@ -1159,5 +1187,73 @@ mod tests {
                 assert!((a - b).abs() < 1e-9, "{rgb:?} came back {back:?}");
             }
         }
+    }
+
+    /// A Steam Deck's panel is 800x1280 and gamescope turns its planes by 270: the game with bars above and below, and
+    /// Steam's menu over the whole screen. The picture stays the game's part when the menu opens, the menu in full.
+    #[test]
+    fn a_decks_turned_planes_lie_upright_and_the_picture_keeps_its_shape() {
+        let place = |rot: u64, r: [i64; 4], i: i32| {
+            let (mut up, mut out) = ([0i64; 4], [0f32; 4]);
+            // SAFETY: arrays of four.
+            unsafe {
+                luch_kms_panel_place(
+                    rot,
+                    800,
+                    1280,
+                    r.as_ptr(),
+                    i,
+                    up.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                )
+            };
+            (up, out)
+        };
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(place(8, [40, 0, 720, 1280], 0), ([0, 40, 1280, 720], whole));
+        assert_eq!(place(8, [0, 0, 800, 1280], 1), ([0, 0, 1280, 800], whole));
+        // A corner of the menu's plane: the top left of the upright picture is the panel's top right.
+        assert_eq!(place(8, [700, 0, 100, 320], 1).0, [0, 0, 320, 100]);
+        assert_eq!(place(2, [700, 0, 100, 320], 1).0, [960, 700, 320, 100]);
+        assert_eq!(place(4, [700, 0, 100, 320], 1).0, [0, 960, 100, 320]);
+        assert_eq!(place(1, [700, 0, 100, 320], 1).0, [700, 0, 100, 320]);
+        // SAFETY: slices and their lengths.
+        let turn = |r: &[u64]| unsafe { luch_kms_common_turn(r.as_ptr(), r.len() as i32) };
+        assert_eq!(turn(&[8, 8]), 8);
+        assert_eq!(turn(&[1]), 1);
+        assert_eq!(turn(&[8, 1]), 0, "turned differently");
+        assert_eq!(turn(&[8 | 16]), 0, "mirrored");
+        // The game in a screen gamescope drew whole, its window fitted there.
+        let fit = |w, h| {
+            let mut r = [0i64; 4];
+            // SAFETY: an array of four.
+            unsafe { luch_kms_fitted(w, h, 1280, 800, r.as_mut_ptr()) };
+            r
+        };
+        assert_eq!(fit(1280, 720), [0, 40, 1280, 720]);
+        assert_eq!(fit(1920, 1080), [0, 40, 1280, 720]);
+        assert_eq!(fit(1280, 800), [0, 0, 1280, 800]);
+        assert_eq!(fit(1024, 768), [106, 0, 1067, 800]);
+        assert_eq!(fit(0, 0), [0, 0, 1280, 800]);
+    }
+
+    /// The pointer over a game's own frame: by its hot spot, in the game's window, whatever the frame's size; by itself
+    /// it makes pictures only while the game is quiet.
+    #[test]
+    fn the_pointer_lies_where_the_game_has_it() {
+        let mut out = [0f32; 4];
+        // SAFETY: an array of four.
+        unsafe {
+            luch_kms_pointer_rect(640.0, 360.0, 4, 8, 32, 32, 1280.0, 720.0, out.as_mut_ptr())
+        };
+        assert_eq!(
+            out,
+            [636.0 / 1280.0, 352.0 / 720.0, 32.0 / 1280.0, 32.0 / 720.0]
+        );
+        // SAFETY: plain values.
+        let due = |now, frame, last| unsafe { luch_kms_pointer_due(now, frame, last, 16_666) } != 0;
+        assert!(!due(100_000, 92_000, 92_000), "with the game's next frame");
+        assert!(due(100_000, 70_000, 70_000), "a game that stands still");
+        assert!(!due(100_000, 10_000, 90_000), "at most 60 a second");
     }
 }
