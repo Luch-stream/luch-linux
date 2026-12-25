@@ -7911,7 +7911,15 @@ pub async fn run(
                                     .filter_map(|d| d.as_str().map(String::from)).collect();
                                 let portal = input.as_ref().is_some_and(|i| i.needs_portal());
                                 tokio::spawn(async move {
-                                    let a = crate::input::ask::ask(&dbus, &name, &devices, crate::input::ask::TIMEOUT).await;
+                                    let a = crate::input::ask::ask(
+                                        &dbus,
+                                        &crate::input::panel::PANEL,
+                                        &name,
+                                        &devices,
+                                        crate::input::ask::TIMEOUT,
+                                        tx.closed(),
+                                    )
+                                    .await;
                                     // The show ended while the person answered: no session to open for it.
                                     let answer = if portal && a != crate::input::Answer::No && !tx.is_closed() {
                                         with_input_portal(a).await

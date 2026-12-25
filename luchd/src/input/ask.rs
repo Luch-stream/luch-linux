@@ -1,9 +1,12 @@
-//! "May Living room TV control this computer?": a notification with three answers. No answer in time is a no.
+//! "May Living room TV control this computer?": a notification with three answers, and the same question for a panel that
+//! shows it itself (panel.rs). The first answer counts; none in time is a no.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use futures_util::StreamExt;
 use zbus::{zvariant, Connection, MatchRule, MessageStream};
+
+use super::panel::Panel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -21,6 +24,13 @@ impl Answer {
             Answer::No => "no",
         }
     }
+
+    /// An answer by its name, as a notification's button and a panel give it.
+    pub fn of(name: &str) -> Option<Self> {
+        [Answer::Once, Answer::Always, Answer::No]
+            .into_iter()
+            .find(|a| a.grant() == name)
+    }
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,78 +41,119 @@ pub fn remembered(saved: Option<&str>) -> Option<Answer> {
     (saved == Some("always")).then_some(Answer::Always)
 }
 
-/// Asks the person through the notification server and waits for a button (or the timeout).
+/// Asks the person through the notification server and a panel (where there is one) and waits for a button, the timeout
+/// or `gone` (the show ended: nothing is left to allow).
 pub async fn ask(
     conn: &Connection,
+    panel: &Panel,
     receiver: &str,
     devices: &[String],
     timeout: Duration,
+    gone: impl Future<Output = ()>,
 ) -> Answer {
-    let what = if devices.is_empty() {
-        "input".to_string()
-    } else {
-        devices.join(", ")
-    };
-    let Ok(proxy) = zbus::Proxy::new(
-        conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    )
-    .await
-    else {
-        return Answer::No;
-    };
-    // Listen before asking: a quick click must not be missed.
-    let Ok(rule) = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.Notifications")
-        .and_then(|b| b.path("/org/freedesktop/Notifications"))
-        .map(|b| b.build())
-    else {
-        return Answer::No;
-    };
-    let Ok(mut signals) = MessageStream::for_match_rule(rule, conn, Some(16)).await else {
-        return Answer::No;
-    };
-    let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
-    hints.insert("urgency", zvariant::Value::U8(2));
-    hints.insert("resident", zvariant::Value::Bool(true));
-    let actions = vec![
-        "once",
-        "Allow once",
-        "always",
-        "Always allow",
-        "no",
-        "Don't allow",
-    ];
-    let summary = format!("May {receiver} control this computer?");
-    let body = format!(
-        "It wants to use its {what} on this desktop. You can take it back from the Luch menu."
-    );
-    let id: u32 = match proxy
-        .call(
-            "Notify",
-            &(
-                "Luch",
-                0u32,
-                "input-touchscreen",
-                summary.as_str(),
-                body.as_str(),
-                actions,
-                hints,
-                0i32,
-            ),
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("[luchd] input: notification: {e}");
-            return Answer::No;
+    let (_open, mut on_panel) = panel.ask(receiver, devices);
+    let shown = Shown::show(conn, receiver, devices).await;
+    let by_panel = async { (&mut on_panel).await.unwrap_or(Answer::No) };
+    let by_notification = async {
+        match &shown {
+            Some(s) => s.answer().await,
+            // No notification server (a Steam Deck's Game Mode): the panel's answer, where one asks.
+            None if panel.there() => std::future::pending().await,
+            None => Answer::No,
         }
     };
-    let wait = async {
+    let answer = tokio::select! {
+        biased;
+        a = by_panel => a,
+        a = by_notification => a,
+        _ = gone => Answer::No,
+        _ = tokio::time::sleep(timeout) => Answer::No,
+    };
+    if let Some(s) = shown {
+        s.close().await;
+    }
+    answer
+}
+
+/// The notification on the screen.
+struct Shown {
+    proxy: zbus::Proxy<'static>,
+    signals: tokio::sync::Mutex<MessageStream>,
+    id: u32,
+}
+
+impl Shown {
+    /// `None` when there is nobody to show it.
+    async fn show(conn: &Connection, receiver: &str, devices: &[String]) -> Option<Self> {
+        let what = if devices.is_empty() {
+            "input".to_string()
+        } else {
+            devices.join(", ")
+        };
+        let proxy = zbus::Proxy::new(
+            conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await
+        .ok()?;
+        // Listen before asking: a quick click must not be missed.
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.Notifications")
+            .and_then(|b| b.path("/org/freedesktop/Notifications"))
+            .map(|b| b.build())
+            .ok()?;
+        let signals = MessageStream::for_match_rule(rule, conn, Some(16))
+            .await
+            .ok()?;
+        let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
+        hints.insert("urgency", zvariant::Value::U8(2));
+        hints.insert("resident", zvariant::Value::Bool(true));
+        let actions = vec![
+            "once",
+            "Allow once",
+            "always",
+            "Always allow",
+            "no",
+            "Don't allow",
+        ];
+        let summary = format!("May {receiver} control this computer?");
+        let body = format!(
+            "It wants to use its {what} on this desktop. You can take it back from the Luch menu."
+        );
+        let id: zbus::Result<u32> = proxy
+            .call(
+                "Notify",
+                &(
+                    "Luch",
+                    0u32,
+                    "input-touchscreen",
+                    summary.as_str(),
+                    body.as_str(),
+                    actions,
+                    hints,
+                    0i32,
+                ),
+            )
+            .await;
+        match id {
+            Ok(id) => Some(Shown {
+                proxy,
+                signals: signals.into(),
+                id,
+            }),
+            Err(e) => {
+                eprintln!("[luchd] input: notification: {e}");
+                None
+            }
+        }
+    }
+
+    /// The button pressed; dismissed without one is a no.
+    async fn answer(&self) -> Answer {
+        let mut signals = self.signals.lock().await;
         while let Some(Ok(m)) = signals.next().await {
             let member = m
                 .header()
@@ -112,20 +163,15 @@ pub async fn ask(
             match member.as_str() {
                 "ActionInvoked" => {
                     if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
-                        if nid == id {
-                            return match action.as_str() {
-                                "once" => Answer::Once,
-                                "always" => Answer::Always,
-                                _ => Answer::No,
-                            };
+                        if nid == self.id {
+                            return Answer::of(&action).unwrap_or(Answer::No);
                         }
                     }
                 }
-                // Dismissed without a button: no.
                 "NotificationClosed"
                     if m.body()
                         .deserialize::<(u32, u32)>()
-                        .is_ok_and(|(nid, _)| nid == id) =>
+                        .is_ok_and(|(nid, _)| nid == self.id) =>
                 {
                     return Answer::No;
                 }
@@ -133,12 +179,14 @@ pub async fn ask(
             }
         }
         Answer::No
-    };
-    let answer = tokio::time::timeout(timeout, wait)
-        .await
-        .unwrap_or(Answer::No);
-    let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,)).await;
-    answer
+    }
+
+    async fn close(self) {
+        let _ = self
+            .proxy
+            .call::<_, _, ()>("CloseNotification", &(self.id,))
+            .await;
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +280,43 @@ mod tests {
         Some((conn, seen, click))
     }
 
+    async fn answer_on(p: &Panel, a: Answer) {
+        let said = p.next(0, Duration::from_secs(5)).await;
+        assert!(p.answer(said["question"].as_u64().unwrap() as u32, a));
+    }
+
+    /// Game Mode: a bus where nobody shows notifications (a peer connection of our own: no server's name on it).
+    #[tokio::test]
+    async fn without_a_notification_server_the_panel_asks_and_without_a_panel_it_is_a_no() {
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let server = zbus::connection::Builder::unix_stream(theirs)
+            .server(guid)
+            .unwrap()
+            .p2p();
+        let client = zbus::connection::Builder::unix_stream(ours).p2p();
+        let (me, server) = tokio::join!(client.build(), server.build());
+        let (me, server) = (me.unwrap(), server.unwrap());
+        server.object_server(); // answers every call: no such object
+        let long = Duration::from_secs(20);
+        let p = Panel::new();
+        let t = std::time::Instant::now();
+        let a = ask(&me, &p, "TV", &[], long, std::future::pending()).await;
+        assert_eq!(a, Answer::No);
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "nobody to ask: at once"
+        );
+        let (a, _) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ask(&me, &p, "TV", &[], long, std::future::pending()).await
+            },
+            answer_on(&p, Answer::Always)
+        );
+        assert_eq!(a, Answer::Always);
+    }
+
     /// Runs on the private session bus of `dbus-run-session -- cargo test`. Skipped where a notification server
     /// already owns the name, as on a desktop's own session bus.
     #[tokio::test]
@@ -248,9 +333,11 @@ mod tests {
         let me = Connection::session().await.unwrap();
         let a = ask(
             &me,
+            &Panel::new(),
             "Living room TV",
             &["touch".into(), "keyboard".into()],
             Duration::from_secs(5),
+            std::future::pending(),
         )
         .await;
         assert_eq!(a, Answer::Always);
@@ -267,7 +354,20 @@ mod tests {
 
         // Nobody answers: no.
         *click.lock().unwrap() = None;
-        let a = ask(&me, "Living room TV", &[], Duration::from_millis(200)).await;
+        let p = Panel::new();
+        let short = Duration::from_millis(200);
+        let a = ask(&me, &p, "TV", &[], short, std::future::pending()).await;
         assert_eq!(a, Answer::No);
+
+        // A panel's answer counts with the notification still up, and the end of the show ends the question.
+        let long = Duration::from_secs(20);
+        let (a, _) = tokio::join!(
+            ask(&me, &p, "TV", &[], long, std::future::pending()),
+            answer_on(&p, Answer::Once)
+        );
+        assert_eq!(a, Answer::Once);
+        let a = ask(&me, &p, "TV", &[], long, async {}).await;
+        assert_eq!(a, Answer::No);
+        assert_eq!(p.next(0, Duration::ZERO).await, serde_json::json!({}));
     }
 }

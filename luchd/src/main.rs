@@ -577,11 +577,16 @@ impl Luch {
     /// (DLNA's live video, tv::screen_ms), on the row when its mirroring takes that way and on that way.
     async fn devices(&self) -> String {
         let groups = self.groups().await;
+        let allowed = saved_choices(input::ask::CHOICES_FILE);
         let s = self.st.lock().await;
         let rows = groups.iter().map(|g| {
             let mut row = tv::describe(g);
             if let Some(l) = levels::of_row(&s, &g.ways) {
                 row["levels"] = l;
+            }
+            // Whether it may control this computer without asking (`SetInputChoice` by that way's id).
+            if let Some(w) = g.ways.iter().find(|w| w.kind.as_str() == "luch") {
+                row["input"] = json!(allowed.get(&w.id).map_or("ask", |c| c.as_str()));
             }
             if let Some(show) = levels::show_of_row(&s, &g.ways) {
                 row["show"] = show;
@@ -1882,6 +1887,27 @@ impl Luch {
             )));
         }
         save_choice(input::ask::CHOICES_FILE, &id, &choice);
+        Ok(())
+    }
+
+    /// For a panel that asks the person itself (Decky: Game Mode shows no notifications): the open question whether a
+    /// receiver may control this computer, `{"question", "name", "devices"}`, or `{}`. Returns once it is another than
+    /// `seen` (0: none), else after 50 s with the same.
+    async fn input_question(&self, seen: u32) -> String {
+        input::panel::PANEL
+            .next(seen, input::panel::WAIT)
+            .await
+            .to_string()
+    }
+
+    /// The person's answer to it: "once", "always" or "no".
+    async fn answer_input(&self, question: u32, answer: String) -> fdo::Result<()> {
+        let a = input::ask::Answer::of(&answer).ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("answer must be once|always|no, not {answer}"))
+        })?;
+        if !input::panel::PANEL.answer(question, a) {
+            return Err(fdo::Error::Failed("that question is closed".into()));
+        }
         Ok(())
     }
 

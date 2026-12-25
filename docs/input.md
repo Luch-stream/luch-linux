@@ -69,7 +69,8 @@ says how `luchd` does it and why.
   is 64 datagrams deep and drops when the injector falls behind, since the next state supersedes them anyway.
 - **The person decides.** The first use asks with a notification: "May Living room TV control this computer?"
   (allow once / always / don't allow; no answer in 60 s is a no). "Always" is kept in `~/.config/luch/input` per
-  receiver id and can be taken back (`SetInputChoice(id, "ask")`). Nothing is injected before a grant. Each
+  receiver id and can be taken back (`SetInputChoice(id, "ask")`). A panel may ask it instead
+  (`InputQuestion`: the Decky plugin, as Game Mode shows no notifications). Nothing is injected before a grant. Each
   datagram carries a random per-session token. It stops blind injection on the LAN. With sealed media and a
   receiver that lists `input_sealed`, the grant asks for sealed input (`"sealed":true`, PROTOCOL.md 4i): the records
   come sealed under the session's media key and luchd drops any datagram in the clear or that does not open, so
