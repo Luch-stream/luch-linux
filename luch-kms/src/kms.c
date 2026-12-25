@@ -553,6 +553,28 @@ static Target *software_target(EGLDisplay d, int W, int H) {
     return t;
 }
 
+/// Builds the programs and draws one small picture with each, into the formats the encoder's surfaces have (R8, RG8):
+/// some drivers finish a shader only for its first draw. The GL error, 0 without one.
+static GLuint programs_drawn(void) {
+    GLuint progs[2];
+    programs(progs);
+    Target *t = software_target(EGL_NO_DISPLAY, 64, 64);
+    for (int i = 0; i < 2; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[i]);
+        glViewport(0, 0, 32, 32);
+        glUseProgram(progs[i]);
+        // Every sampler its own unit, as the grabber has them.
+        for (int l = 0; l <= max_layers; l++) {
+            char name[16] = "cur";
+            if (l < max_layers) snprintf(name, sizeof name, "l%d", l);
+            glUniform1i(glGetUniformLocation(progs[i], name), l);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glFinish();
+    return glGetError();
+}
+
 static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H, int hdr) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
     for (int i = 0; i < n_targets; i++) if (targets[i].id == id) return &targets[i];
@@ -1213,6 +1235,48 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
     return 0;
 }
 
+/// The render node of the GPU that owns `card`, in `buf`; the first one when the card tells none.
+static const char *render_node(int card, char *buf, size_t n) {
+    drmDevicePtr dev = NULL;
+    int known = drmGetDevice2(card, 0, &dev) == 0 && dev && (dev->available_nodes & (1 << DRM_NODE_RENDER)) &&
+                dev->nodes[DRM_NODE_RENDER];
+    snprintf(buf, n, "%s", known ? dev->nodes[DRM_NODE_RENDER] : "/dev/dri/renderD128");
+    if (dev) drmFreeDevice(&dev);
+    return buf;
+}
+
+/// Builds the shaders and draws with them once, for `--serve`: the driver then has them in the cache the service gives
+/// its grabbers, and a show starts without the wait (a Steam Deck: 2.4 to 3.7 s). On the GPU of the card with a picture,
+/// or of the first card when every screen is off.
+int luch_kms_shaders_ahead(void) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int64_t t = mono_us();
+    const char *card_path = getenv("LUCH_KMS_CARD"), *render = getenv("LUCH_KMS_RENDER");
+    char node[64] = "";
+    const int pass_firmware = !card_path && luch_gpu_card_exists();
+    for (int i = 0; i < 8 && !render; i++) {
+        char probe[32];
+        snprintf(probe, sizeof probe, "/dev/dri/card%d", i);
+        int card = open(card_path ? card_path : probe, O_RDWR | O_CLOEXEC);
+        if (card >= 0 && !(pass_firmware && luch_card_is_firmware(card))) {
+            uint32_t crtc = 0;
+            drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+            drmModePlaneRes *pr = drmModeGetPlaneResources(card);
+            int shows = pr && find_plane(card, &crtc);
+            if (pr) drmModeFreePlaneResources(pr);
+            if (shows || !node[0]) render_node(card, node, sizeof node);
+            if (shows) render = node;
+        }
+        if (card >= 0) close(card);
+        if (card_path) break;
+    }
+    if (!render) render = node[0] ? node : "/dev/dri/renderD128";
+    egl_init(render);
+    GLuint bad = programs_drawn();
+    fprintf(stderr, "luch-kms: shaders ready ahead in %d ms%s\n", (int)((mono_us() - t) / 1000), bad ? " (not drawn)" : "");
+    return 0;
+}
+
 int luch_kms_main(int argc, char **argv) {
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
@@ -1287,17 +1351,7 @@ int luch_kms_main(int argc, char **argv) {
     // matching EGL device below, so the scanout DMA-BUFs can be imported into its context.
     char render_buf[64];
     const char *render = render_env;
-    if (!render) {
-        drmDevicePtr dev = NULL;
-        if (drmGetDevice2(card, 0, &dev) == 0 && dev && (dev->available_nodes & (1 << DRM_NODE_RENDER)) &&
-            dev->nodes[DRM_NODE_RENDER]) {
-            snprintf(render_buf, sizeof render_buf, "%s", dev->nodes[DRM_NODE_RENDER]);
-            render = render_buf;
-        } else {
-            render = "/dev/dri/renderD128";
-        }
-        if (dev) drmFreeDevice(&dev);
-    }
+    if (!render) render = render_node(card, render_buf, sizeof render_buf);
     fprintf(stderr, "luch-kms: render node %s\n", render);
 
     PlaneProps cpp = {0};
@@ -1308,7 +1362,9 @@ int luch_kms_main(int argc, char **argv) {
 
     EGLDisplay egl = egl_init(render);
     GLuint progs[2];
+    int64_t shaders_at = mono_us();
     programs(progs);
+    int64_t encoder_at = mono_us();
     for (int i = 0; i < 2; i++) {
         glUseProgram(progs[i]);
         for (int l = 0; l < max_layers; l++) {
@@ -1327,6 +1383,8 @@ int luch_kms_main(int argc, char **argv) {
     if (open_encoder(render, &codec_name, cpu, render_is_nvidia(render), W, H, FPS, KBPS, hdr, profile, &c, &pool, &software,
                      refused, sizeof refused) < 0)
         die_encoder("%s", refused);
+    fprintf(stderr, "luch-kms: shaders in %d ms, encoder in %d ms\n", (int)((encoder_at - shaders_at) / 1000),
+            (int)((mono_us() - encoder_at) / 1000));
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)%s\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
             !software ? "VA" : strstr(codec_name, "_nvenc") ? "NVENC" : "CPU", hdr ? ", HDR10" : "");

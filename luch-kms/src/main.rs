@@ -4,15 +4,18 @@
 //! Flatpak, where file capabilities do not work): each connection to SOCKET sends one line of options
 //! (`--size WxH --fps N --kbps N --codec h264|hevc|av1 [--encode cpu]`), then gets the same stream and control a
 //! child would (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
+//! As root it keeps the shaders its grabbers build in `/run/luch-kms` (memory, root's alone) and builds them once when
+//! it starts, so that a show does not wait for them.
 use std::ffi::{c_char, c_int, c_ulong, CString, OsStr, OsString};
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{fchown, OpenOptionsExt};
+use std::os::unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 extern "C" {
+    fn luch_kms_shaders_ahead() -> c_int;
     fn luch_kms_main(argc: c_int, argv: *const *const c_char) -> c_int;
     fn getauxval(kind: c_ulong) -> c_ulong;
     fn clearenv() -> c_int;
@@ -150,10 +153,58 @@ fn hello(args: Vec<String>) -> (Vec<String>, bool) {
     (out, said)
 }
 
+/// Where the service keeps the shaders its grabbers build: in memory (/run), so new after each start of the computer.
+const SHADERS: &str = "/run/luch-kms";
+
+/// `dir` as a folder only this user can look into, made if missing. None when something else is there: a link, another
+/// user's folder, one open to others.
+fn private_dir(dir: &Path) -> Option<&Path> {
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    let m = std::fs::symlink_metadata(dir).ok()?;
+    // SAFETY: reads this process's own identity.
+    let me = unsafe { libc::geteuid() };
+    (m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0).then_some(dir)
+}
+
+/// The driver's shader cache for the service's grabbers: `dir`, or none at all. Never the default folder in someone's
+/// home: what is cached there is loaded into the GPU's driver, which runs here as root.
+fn shader_cache(dir: Option<&Path>) -> Vec<(&'static str, OsString)> {
+    match dir {
+        Some(dir) => vec![
+            ("MESA_SHADER_CACHE_DISABLE", "false".into()),
+            ("MESA_SHADER_CACHE_DIR", dir.into()),
+            ("MESA_SHADER_CACHE_MAX_SIZE", "32M".into()),
+        ],
+        None => vec![("MESA_SHADER_CACHE_DISABLE", "true".into())],
+    }
+}
+
+/// Builds the shaders in the background, so that the first show does not wait for them.
+fn shaders_ahead(exe: &Path, cache: &[(&'static str, OsString)]) {
+    let child = Command::new(exe)
+        .arg("--shaders")
+        .envs(cache.iter().cloned())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
     let listener = listen(Path::new(path), uid)?;
     eprintln!("luch-kms: serving {path}");
     let exe = std::env::current_exe()?;
+    // SAFETY: reads this process's own identity.
+    let root = unsafe { libc::geteuid() } == 0;
+    let kept = root.then(|| private_dir(Path::new(SHADERS))).flatten();
+    let cache = shader_cache(kept);
+    if kept.is_some() {
+        shaders_ahead(&exe, &cache);
+    }
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
         // The first line, read byte by byte so nothing of the stream is swallowed.
@@ -188,6 +239,7 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
         // One child per client and the loop goes on: two receivers can be shown to at once, and a session that is still
         // running (a phone left on) must not keep the next one waiting with a black picture.
         let mut grabber = Command::new(&exe);
+        grabber.envs(cache.iter().cloned());
         if let Some(uid) = uid {
             // Whose games may hand their frames over (game.h).
             grabber.env("LUCH_KMS_GAMES", uid.to_string());
@@ -227,6 +279,8 @@ enum Run {
     /// The grabber, with its options as given.
     Grab,
     Serve(String, Option<u32>),
+    /// The service's own: the shaders built ahead, into its cache.
+    Shaders,
     Print(String),
     Wrong(String),
 }
@@ -236,6 +290,7 @@ fn command(args: &[String]) -> Run {
         [a] if a == "--version" || a == "-V" => {
             return Run::Print(format!("luch-kms {}", env!("CARGO_PKG_VERSION")))
         }
+        [a] if a == "--shaders" => return Run::Shaders,
         [a] if a == "--help" || a == "-h" => return Run::Print(USAGE.into()),
         _ => {}
     }
@@ -280,6 +335,14 @@ fn main() {
             }
             return;
         }
+        Run::Shaders => {
+            // SAFETY: the first only lowers this process's own priority (a game may be running), the second takes
+            // nothing.
+            std::process::exit(unsafe {
+                libc::nice(19);
+                luch_kms_shaders_ahead()
+            });
+        }
         Run::Print(s) => {
             // Quietly when stdout is closed (`luch-kms --help | head -1`): no panic.
             use std::io::Write;
@@ -299,7 +362,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, listen, options, own, privileged_environment, Run, USAGE};
+    use super::{
+        command, listen, options, own, private_dir, privileged_environment, shader_cache, Run,
+        USAGE,
+    };
     use std::ffi::OsString;
 
     /// `listen` sets the whole process's file mode mask for a moment: a folder another test makes just then would be
@@ -311,7 +377,32 @@ mod tests {
     }
 
     #[test]
+    fn shaders_are_kept_only_in_a_folder_of_ones_own() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _mask = MASK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("luch-shaders-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("own");
+        assert_eq!(private_dir(&dir), Some(dir.as_path()));
+        assert_eq!(private_dir(&dir), Some(dir.as_path()), "there already");
+        let link = base.join("link");
+        symlink(&dir, &link).unwrap();
+        assert_eq!(private_dir(&link), None, "a link");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_dir(&dir), None, "open to others");
+        assert_eq!(private_dir(&base.join("no/such")), None);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(
+            shader_cache(None),
+            [("MESA_SHADER_CACHE_DISABLE", "true".into())]
+        );
+        assert!(shader_cache(Some(&dir)).contains(&("MESA_SHADER_CACHE_DIR", dir.clone().into())));
+    }
+
+    #[test]
     fn only_the_grabbers_own_options_start_it() {
+        assert_eq!(run(&["--shaders"]), Run::Shaders);
+        assert!(options("--shaders 1").is_none(), "not a client's to ask");
         assert_eq!(run(&[]), Run::Grab);
         assert_eq!(
             run(&[
