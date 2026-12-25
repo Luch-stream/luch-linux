@@ -114,6 +114,17 @@ pub struct Client {
 
 /// How long one answer may take.
 pub const ANSWER_IN: Duration = Duration::from_secs(8);
+/// How long a device may take to show its code (`/pair-pin-start`, answered once the code is on the screen): a Mac that
+/// had not shown one for a while took 9.2 s, and the code came up just after we had given up.
+pub const CODE_SHOWN_IN: Duration = Duration::from_secs(25);
+
+fn answer_in(target: &str) -> Duration {
+    if target == "/pair-pin-start" {
+        CODE_SHOWN_IN
+    } else {
+        ANSWER_IN
+    }
+}
 
 impl Client {
     /// Whether the device closed the connection (or it broke), looked at without waiting or taking anything from it.
@@ -232,7 +243,7 @@ impl Client {
                 return Ok(m);
             }
             let mut buf = vec![0u8; 16 * 1024];
-            let n = tokio::time::timeout(ANSWER_IN, self.stream.read(&mut buf))
+            let n = tokio::time::timeout(answer_in(&target), self.stream.read(&mut buf))
                 .await
                 .map_err(|_| format!("the device did not answer {method}"))?
                 .map_err(|e| format!("the connection broke: {e}"))?;
@@ -286,6 +297,14 @@ pub fn transport_option(t: &str, key: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Mac of 2026-12-25 took 9.2 s to put its code on the screen; every other answer keeps its short wait.
+    #[test]
+    fn a_slow_mac_gets_the_time_to_show_its_code() {
+        assert!(answer_in("/pair-pin-start") >= Duration::from_secs(20));
+        assert_eq!(answer_in("/pair-setup"), ANSWER_IN);
+        assert_eq!(answer_in("rtsp://192.0.2.1/1"), ANSWER_IN);
+    }
 
     #[test]
     fn messages_are_read_whole_and_in_pieces() {
