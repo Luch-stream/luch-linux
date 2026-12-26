@@ -402,6 +402,9 @@ static GLuint program(const char *frag, char *why, size_t n) {
 // The layers' samplers and blend(), which lays them over each other, are written for the number of layers the driver links
 // (frag_source): six external samplers and the cursor's are more than some drivers have units for (LUCH-3A).
 #define FRAG_TOP "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n"
+// The colours' math is only in the shaders of an HDR picture or stream (COLOURS): it is written out for every layer, and a
+// phone's GPU driver took longer to build that than a show waits for its first picture (a PinePhone Pro, Panfrost).
+#define FRAG_COLOURS "#define COLOURS\n"
 #define FRAG_HEAD "uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   /* Colours: tf[i] what layer i's pixels are (VKCAP_SDR 0, VKCAP_PQ 1, VKCAP_LINEAR 2), hdr what the    */ \
                   /* stream is (0: BT.709 SDR, 1: BT.2020 PQ), peak the HDR picture's brightest in units of 203 cd/m²,   */ \
@@ -416,6 +419,7 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "bool inside(int i, vec2 p, out vec2 t) { vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
                   "  t = area[i].xy + q * area[i].zw;\n" \
                   "  return !(any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))); }\n" \
+                  "#ifdef COLOURS\n" \
                   "const mat3 TO2020 = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595);\n" \
                   "const mat3 TO709 = mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349, 1.118730);\n" \
                   /* Layer i's texel in the stream's colour. HDR to SDR as luchd's converted media (conv.c): highlights     */ \
@@ -442,6 +446,9 @@ static GLuint program(const char *frag, char *why, size_t n) {
                   "    if (f == 1) l = TO709 * l;\n" \
                   "    e = pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.4)); }\n" \
                   "  return vec4(e * a, k.a); }\n" \
+                  "#else\n" \
+                  "vec4 conv(vec4 k, int f, bool pre) { return k; }\n" \
+                  "#endif\n" \
                   "vec3 over(vec3 c, vec4 k, int i) {\n" \
                   "  if (how[i].y > 1.5) k.a = 1.0; else if (how[i].y > 0.5) k.rgb *= k.a;\n" \
                   "  k *= how[i].x; return k.rgb + c * (1.0 - k.a); }\n" \
@@ -470,16 +477,14 @@ static const char *FRAG_UV = FRAG_HEAD
     "  float v = dot(c, vec3(0.5, -0.4542, -0.0458)) * (224.0/255.0) + 128.0/255.0;\n"
     "  o = vec4(u, v, 0.0, 1.0); }\n";
 
-/// The layers the shaders blend, at most MAX_LAYERS: fewer when a driver cannot link that many samplers.
-static int max_layers = MAX_LAYERS;
-
 /// A fragment shader of `body` (FRAG_Y or FRAG_UV) blending `n` layers: their samplers l0.. and blend(), which lays
-/// them over black bottom up, each layer's texture read inline by its own sampler's name. malloc'ed.
-static char *frag_source(const char *body, int n) {
-    size_t cap = strlen(FRAG_TOP) + strlen(body) + 256 + (size_t)n * 200;
+/// them over black bottom up, each layer's texture read inline by its own sampler's name; `colours`: with the HDR math.
+/// malloc'ed.
+static char *frag_source(const char *body, int n, int colours) {
+    size_t cap = strlen(FRAG_TOP) + strlen(FRAG_COLOURS) + strlen(body) + 256 + (size_t)n * 200;
     char *src = malloc(cap);
     if (!src) DIE("out of memory");
-    size_t at = (size_t)snprintf(src, cap, "%suniform samplerExternalOES", FRAG_TOP);
+    size_t at = (size_t)snprintf(src, cap, "%s%suniform samplerExternalOES", FRAG_TOP, colours ? FRAG_COLOURS : "");
     for (int i = 0; i < n; i++) at += (size_t)snprintf(src + at, cap - at, "%s l%d", i ? "," : "", i);
     at += (size_t)snprintf(src + at, cap - at, ";\nvec3 blend(vec2 p);\n%s\nvec3 blend(vec2 p) { vec3 c = vec3(0.0); vec2 t;", body);
     for (int i = 0; i < n; i++)
@@ -490,30 +495,53 @@ static char *frag_source(const char *body, int n) {
     return src;
 }
 
-/// The Y and UV programs, with as many layers as the driver links: six, else three, else one (the cursor's sampler
-/// is one more). Neither linking even with one layer stops luch-kms, with the linker's words and the GPU's name.
-static void programs(GLuint progs[2]) {
+/// The Y and UV programs, and how many layers they blend: as many as the driver links, six, else three, else one (the
+/// cursor's sampler is one more).
+typedef struct { GLuint p[2]; int layers; } Programs;
+
+/// Builds them into `out`, every sampler its own unit (l0.. from 0, the cursor's after them). Neither linking even with
+/// one layer stops luch-kms, with the linker's words and the GPU's name.
+static void programs(Programs *out, int colours) {
     static const int tries[] = {MAX_LAYERS, 3, 1};
     char why[512] = "";
+    int64_t at = mono_us();
     for (size_t t = 0; t < sizeof tries / sizeof *tries; t++) {
-        max_layers = tries[t];
+        const int n = tries[t];
         const char *bodies[2] = {FRAG_Y, FRAG_UV};
+        out->p[0] = out->p[1] = 0;
         for (int i = 0; i < 2; i++) {
-            char *src = frag_source(bodies[i], max_layers);
-            progs[i] = program(src, why, sizeof why);
+            char *src = frag_source(bodies[i], n, colours);
+            out->p[i] = program(src, why, sizeof why);
             free(src);
-            if (!progs[i]) break;
+            if (!out->p[i]) break;
         }
-        if (progs[0] && progs[1]) {
-            if (max_layers < MAX_LAYERS) fprintf(stderr, "luch-kms: the shaders blend at most %d plane(s) on this GPU\n", max_layers);
+        if (out->p[0] && out->p[1]) {
+            out->layers = n;
+            for (int i = 0; i < 2; i++) {
+                glUseProgram(out->p[i]);
+                for (int l = 0; l <= n; l++) {
+                    char name[16] = "cur";
+                    if (l < n) snprintf(name, sizeof name, "l%d", l);
+                    glUniform1i(glGetUniformLocation(out->p[i], name), l);
+                }
+            }
+            if (n < MAX_LAYERS) fprintf(stderr, "luch-kms: the shaders blend at most %d plane(s) on this GPU\n", n);
+            fprintf(stderr, "luch-kms: the %s shaders in %d ms\n", colours ? "HDR" : "SDR", (int)((mono_us() - at) / 1000));
             return;
         }
-        if (progs[0]) glDeleteProgram(progs[0]);
-        progs[0] = progs[1] = 0;
-        fprintf(stderr, "luch-kms: the shaders with %d layer(s) do not build: %s\n", max_layers, why);
+        if (out->p[0]) glDeleteProgram(out->p[0]);
+        fprintf(stderr, "luch-kms: the shaders with %d layer(s) do not build: %s\n", n, why);
     }
     DIE("link failed: %s (GL_RENDERER %s, GL_VERSION %s)", why, (const char *)glGetString(GL_RENDERER),
         (const char *)glGetString(GL_VERSION));
+}
+
+/// The programs for a picture, built when first asked for: with the HDR math (`colours`) or without.
+static Programs *programs_for(int colours) {
+    static Programs built[2];
+    Programs *g = &built[!!colours];
+    if (!g->p[0]) programs(g, colours);
+    return g;
 }
 
 // ---------- caches ----------
@@ -531,6 +559,9 @@ typedef struct { Source s[8]; int next; } Cache;
 #include "efc.h"
 #include "game.h"
 static Cache plane_cache[MAX_PLANES], cursor_cache;
+
+/// Whether a picture needs the shaders with the HDR math: an HDR stream, or anything on the screen that is not SDR.
+static int needs_colours(int hdr, int hdr_pixels, int cur_tf) { return hdr || hdr_pixels || cur_tf != VKCAP_SDR; }
 
 static Target *software_target(EGLDisplay d, int W, int H) {
     (void)d;
@@ -553,25 +584,20 @@ static Target *software_target(EGLDisplay d, int W, int H) {
     return t;
 }
 
-/// Builds the programs and draws one small picture with each, into the formats the encoder's surfaces have (R8, RG8):
-/// some drivers finish a shader only for its first draw. The GL error, 0 without one.
+/// Builds the programs, SDR's first, and draws one small picture with each, into the formats the encoder's surfaces have
+/// (R8, RG8): some drivers finish a shader only for its first draw. The GL error, 0 without one.
 static GLuint programs_drawn(void) {
-    GLuint progs[2];
-    programs(progs);
-    Target *t = software_target(EGL_NO_DISPLAY, 64, 64);
-    for (int i = 0; i < 2; i++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[i]);
-        glViewport(0, 0, 32, 32);
-        glUseProgram(progs[i]);
-        // Every sampler its own unit, as the grabber has them.
-        for (int l = 0; l <= max_layers; l++) {
-            char name[16] = "cur";
-            if (l < max_layers) snprintf(name, sizeof name, "l%d", l);
-            glUniform1i(glGetUniformLocation(progs[i], name), l);
+    for (int colours = 0; colours < 2; colours++) {
+        const Programs *g = programs_for(colours);
+        Target *t = software_target(EGL_NO_DISPLAY, 64, 64);
+        for (int i = 0; i < 2; i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[i]);
+            glViewport(0, 0, 32, 32);
+            glUseProgram(g->p[i]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
         }
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
     }
-    glFinish();
     return glGetError();
 }
 
@@ -1361,20 +1387,10 @@ int luch_kms_main(int argc, char **argv) {
     int turns = upright_turns(card, plane, crtc);
 
     EGLDisplay egl = egl_init(render);
-    GLuint progs[2];
+    // Ahead of the encoder: a show waits for its first picture a few seconds only. The others are built if they are needed.
     int64_t shaders_at = mono_us();
-    programs(progs);
+    programs_for(hdr);
     int64_t encoder_at = mono_us();
-    for (int i = 0; i < 2; i++) {
-        glUseProgram(progs[i]);
-        for (int l = 0; l < max_layers; l++) {
-            char name[16];
-            snprintf(name, sizeof name, "l%d", l);
-            glUniform1i(glGetUniformLocation(progs[i], name), l);
-        }
-        glUniform1i(glGetUniformLocation(progs[i], "cur"), max_layers);
-        glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
-    }
 
     AVBufferRef *pool = NULL;
     AVCodecContext *c = NULL;
@@ -1474,7 +1490,6 @@ int luch_kms_main(int argc, char **argv) {
         if (!!drawn != game_was) {
             game_was = !!drawn;
             fprintf(stderr, "luch-kms: %s\n", drawn ? "the game's frames" : "the screen's frames");
-            for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "rot"), drawn ? 0 : turns); }
         }
         if (t0 - screen_at > 1000000) { pq_screen = screen_pq(card, crtc, &screen_nits, &screen_is); one_tf = plane_tf(card, &one); screen_at = t0; }
         if (drawn) count = 0;
@@ -1485,7 +1500,7 @@ int luch_kms_main(int argc, char **argv) {
                 read_mode(card, crtc, &screen_w, &screen_h); // the resolution may change during a show
                 memset(layers, 0, sizeof layers);
                 count = read_layers(card, crtc, planes, n_planes, fbs, layers);
-                if (count > max_layers) count = max_layers; // the bottom ones: the screen itself first
+                if (count > MAX_LAYERS) count = MAX_LAYERS;
                 memcpy(read_fbs, fbs, sizeof fbs); read_at = t0;
             }
         } else {
@@ -1621,10 +1636,14 @@ int luch_kms_main(int argc, char **argv) {
             game_wait(&game); // the encoder has no way to wait for the game's drawing on the GPU
             efc.src = as_is; direct++;
         } else {
+            const int cur_tf = !hand_on && pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR;
+            const Programs *g = programs_for(needs_colours(hdr, hdr_pixels, cur_tf));
+            const GLuint *progs = g->p;
+            if (shown > g->layers) shown = g->layers; // the bottom ones: the screen itself first
             for (int i = 0; i < shown; i++) {
                 glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
             }
-            if (cs || hand_on) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, hand_on ? hand_tex : cs->tex); }
+            if (cs || hand_on) { glActiveTexture(GL_TEXTURE0 + g->layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, hand_on ? hand_tex : cs->tex); }
             // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
             Rect cr = upright_rect(spin, screen_w, screen_h, (Rect){ cur.x, cur.y, cur.w ? cur.w : cw, cur.h ? cur.h : ch });
             float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
@@ -1637,7 +1656,8 @@ int luch_kms_main(int argc, char **argv) {
                 glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
                 glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
                 glUniform1iv(glGetUniformLocation(progs[i], "tf[0]"), shown, tf);
-                glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), !hand_on && pq_screen && app < 0 ? VKCAP_PQ : VKCAP_SDR);
+                glUniform1i(glGetUniformLocation(progs[i], "cur_tf"), cur_tf);
+                glUniform1i(glGetUniformLocation(progs[i], "rot"), drawn ? 0 : turns); // a game's own picture is upright
                 glUniform1i(glGetUniformLocation(progs[i], "hdr"), hdr);
                 glUniform1f(glGetUniformLocation(progs[i], "peak"), peak);
                 glUniform1f(glGetUniformLocation(progs[i], "white"), white);
@@ -1804,13 +1824,14 @@ int luch_kms_encoder_refusal_as(const char *render, const char *codec, int cpu, 
     return 0;
 }
 
-// The fragment shader luch-kms builds for `n` layers: the Y one, or the UV one with `uv`. malloc'ed. For the tests.
-char *luch_kms_frag_source(int uv, int n) { return frag_source(uv ? FRAG_UV : FRAG_Y, n); }
+// The fragment shader luch-kms builds for `n` layers: the Y one, or the UV one with `uv`, with the HDR math or not (`colours`). malloc'ed. For the tests.
+char *luch_kms_frag_source(int uv, int n, int colours) { return frag_source(uv ? FRAG_UV : FRAG_Y, n, colours); }
+int luch_kms_needs_colours(int hdr, int hdr_pixels, int cur_tf) { return needs_colours(hdr, hdr_pixels, cur_tf); }
 
 // Whether the programs for `n` layers build on the default EGL display (Mesa's surfaceless one, llvmpipe without a
 // GPU): 0, 1 with the compiler's or linker's words in `why`, or -1 with no EGL/GLES 3 context to build them in. For
 // the tests; the grabber builds them through programs().
-int luch_kms_shaders_refusal(int n, char *why, size_t len) {
+int luch_kms_shaders_refusal(int n, int colours, char *why, size_t len) {
     snprintf(why, len, "no EGL");
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) return -1;
@@ -1819,7 +1840,7 @@ int luch_kms_shaders_refusal(int n, char *why, size_t len) {
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) { eglTerminate(d); return -1; }
     int r = 0;
     for (int uv = 0; uv < 2 && !r; uv++) {
-        char *src = luch_kms_frag_source(uv, n);
+        char *src = luch_kms_frag_source(uv, n, colours);
         GLuint p = program(src, why, len);
         free(src);
         if (p) glDeleteProgram(p); else r = 1;

@@ -648,9 +648,19 @@ mod tests {
     }
 
     extern "C" {
-        fn luch_kms_frag_source(uv: std::ffi::c_int, n: std::ffi::c_int) -> *mut std::ffi::c_char;
+        fn luch_kms_frag_source(
+            uv: std::ffi::c_int,
+            n: std::ffi::c_int,
+            colours: std::ffi::c_int,
+        ) -> *mut std::ffi::c_char;
+        fn luch_kms_needs_colours(
+            hdr: std::ffi::c_int,
+            hdr_pixels: std::ffi::c_int,
+            cur_tf: std::ffi::c_int,
+        ) -> std::ffi::c_int;
         fn luch_kms_shaders_refusal(
             n: std::ffi::c_int,
+            colours: std::ffi::c_int,
             why: *mut std::ffi::c_char,
             len: usize,
         ) -> std::ffi::c_int;
@@ -777,11 +787,11 @@ mod tests {
     /// The layer counts luch-kms tries, as programs() does: six, then three, then one.
     const LAYER_TRIES: [i32; 3] = [6, 3, 1];
 
-    /// The fragment shader luch-kms builds for `n` layers (Y, or UV with `uv`).
-    fn frag_source(uv: bool, n: i32) -> String {
+    /// The fragment shader luch-kms builds for `n` layers (Y, or UV with `uv`), with the HDR math (`colours`) or not.
+    fn frag_source(uv: bool, n: i32, colours: bool) -> String {
         // SAFETY: returns a malloc'ed NUL-terminated string (or exits on no memory), freed here.
         unsafe {
-            let p = luch_kms_frag_source(uv as std::ffi::c_int, n);
+            let p = luch_kms_frag_source(uv as std::ffi::c_int, n, colours as std::ffi::c_int);
             let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
             libc::free(p.cast());
             s
@@ -794,8 +804,8 @@ mod tests {
     #[test]
     fn no_shader_function_takes_a_sampler() {
         for n in LAYER_TRIES {
-            for uv in [false, true] {
-                let src = frag_source(uv, n);
+            for (uv, colours) in [(false, false), (true, false), (false, true), (true, true)] {
+                let src = frag_source(uv, n, colours);
                 let mut depth = 0i32;
                 for (at, ch) in src.char_indices() {
                     match ch {
@@ -818,14 +828,28 @@ mod tests {
         }
     }
 
+    /// An SDR picture's shaders come without the HDR math, which a phone's GPU driver builds for longer than a show
+    /// waits for its first picture (a PinePhone Pro, 0.8.2); anything of HDR asks for the others.
+    #[test]
+    fn only_an_hdr_picture_has_the_hdr_math_built() {
+        for uv in [false, true] {
+            assert!(!frag_source(uv, 6, false).contains("#define COLOURS"));
+            assert!(frag_source(uv, 6, true).contains("#define COLOURS"));
+        }
+        let needs =
+            |hdr, pixels, cursor| unsafe { luch_kms_needs_colours(hdr, pixels, cursor) } != 0;
+        assert!(!needs(0, 0, 0));
+        assert!(needs(1, 0, 0) && needs(0, 1, 0) && needs(0, 0, 1));
+    }
+
     /// Every program luch-kms may ask a driver for builds, here on Mesa's software GL (llvmpipe, EGL surfaceless).
     /// Without a GLES 3 context to build them in (no Mesa), there is nothing to check.
     #[test]
     fn the_shaders_build() {
-        for n in LAYER_TRIES {
+        for (n, colours) in LAYER_TRIES.iter().flat_map(|&n| [(n, 0), (n, 1)]) {
             let mut why = [0 as std::ffi::c_char; 2048];
             // SAFETY: a buffer of its length; the C side NUL-terminates it.
-            let r = unsafe { luch_kms_shaders_refusal(n, why.as_mut_ptr(), why.len()) };
+            let r = unsafe { luch_kms_shaders_refusal(n, colours, why.as_mut_ptr(), why.len()) };
             // SAFETY: NUL-terminated by the C side.
             let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
             if r < 0 {
@@ -837,7 +861,7 @@ mod tests {
                 eprintln!("no EGL/GLES 3 context here: the shaders are not built");
                 return;
             }
-            assert_eq!(r, 0, "{n} layer(s): {why}");
+            assert_eq!(r, 0, "{n} layer(s), colours {colours}: {why}");
             eprintln!("{n} layer(s): the shaders build on {why}");
         }
     }
