@@ -3557,12 +3557,18 @@ mod tests {
             .await
             .unwrap();
         luchctl(&["audio", "format"]).await.unwrap();
-        assert!(luchctl(&["audio", "format", "aac"]).await.is_err());
+        luchctl(&["audio", "format", "aac", "tv"]).await.unwrap();
+        assert!(luchctl(&["audio", "format", "mp3"]).await.is_err());
         assert!(luchctl(&["audio", "format", "default"]).await.is_err());
         let set = |i: &str, f: &str| (i.to_string(), f.to_string());
         assert_eq!(
             formats.lock().unwrap().as_slice(),
-            [set("", "pcm"), set("tv", "opus"), set("tv", "default")]
+            [
+                set("", "pcm"),
+                set("tv", "opus"),
+                set("tv", "default"),
+                set("tv", "aac")
+            ]
         );
     }
 
