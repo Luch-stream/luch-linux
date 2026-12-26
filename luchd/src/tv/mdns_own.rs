@@ -5,7 +5,8 @@
 //! for `_airplay._tcp.local` and `_raop._tcp.local` (PTR) at the start and on every `Find`/`Refresh`, and reads every
 //! answer whatever port it came from: PTR to the instance, its SRV and TXT, the A of the SRV's target. What it finds
 //! goes into the same list as Avahi's (`Tvs::saw_own`); where Avahi knows the same announcement, Avahi's stays.
-//! Records live for their TTL (a TTL of 0 is a goodbye); before they run out they are asked for again.
+//! Records live for their TTL (a TTL of 0 is a goodbye); before they run out they are asked for again. While no list
+//! of TVs is open (attention.rs) nothing is asked and nothing runs out; the LAN is asked again when one opens.
 //!
 //! Only IPv4, only these two types, only what a device needs. Every count, length and pointer of a packet is checked:
 //! a packet that does not hold together is dropped whole.
@@ -32,6 +33,8 @@ const A: u16 = 1;
 const MAX_TTL: u32 = 4500;
 /// Without anything to refresh, asked again this often: a device switched on later answers.
 const QUERY_EVERY: Duration = Duration::from_secs(300);
+/// How long records that ran out while no list was open are kept once one opens.
+const SPARED: Duration = Duration::from_secs(3);
 /// So many records at most (every responder on the LAN answers into 5353): the soonest to expire go first.
 const MAX_RECORDS: usize = 512;
 /// Followed compression pointers per name; RFC 1035 names are at most 255 bytes.
@@ -417,9 +420,14 @@ pub async fn listen(tvs: Arc<Tvs>, on_change: impl Fn() + Send + Sync) {
     let mut shown: HashMap<Key, Device> = HashMap::new();
     let mut next_query = Instant::now();
     let mut asked = Instant::now();
+    let mut watched = true;
+    let mut ask = true;
+    // What ran out while nobody looked has this long to answer again.
+    let mut spared = Instant::now();
     loop {
         let now = Instant::now();
-        if now >= next_query {
+        if ask || (watched && now >= next_query) {
+            ask = false;
             // The interfaces as they are now: Wi-Fi comes and goes.
             let ifaces: Vec<Iface> = scan::interfaces()
                 .into_iter()
@@ -486,10 +494,17 @@ pub async fn listen(tvs: Arc<Tvs>, on_change: impl Fn() + Send + Sync) {
                     changed = cache.add(recs, &ifname, Instant::now());
                 }
             }
-            _ = tvs.ask_mdns.notified() => next_query = Instant::now(),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {
+            _ = tvs.ask_mdns.notified() => ask = true,
+            _ = crate::attention::get().turned(watched) => {
+                watched = !watched;
+                if watched {
+                    ask = true;
+                    spared = Instant::now() + SPARED;
+                }
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)), if watched => {
                 let now = Instant::now();
-                changed = cache.expire(now);
+                changed = now >= spared && cache.expire(now);
                 if cache.next_stale(asked).is_some_and(|s| s <= now) {
                     next_query = now;
                 }

@@ -1,10 +1,15 @@
 """Isolated D-Bus discovery regression check. Build target/debug/luchd first.
-Requires PyGObject and dbus-daemon; --minute also checks the real 60-second timer.
-Run from the repository root; the desktop Avahi and Luch services are untouched.
+Requires PyGObject and dbus-daemon; --minute also checks the real 60-second timer of an open list.
+Run from the repository root; the desktop Avahi and Luch services are untouched. It runs in a network namespace of its
+own (unshare -rn): luchd looks through every address of the networks it is in, and those are not the test's to ask.
 """
 from gi.repository import Gio, GLib
 import json, os, socket, subprocess, sys, tempfile, threading, time, traceback
 from pathlib import Path
+
+if [n for _, n in socket.if_nameindex()] != ['lo']:
+    os.execvp('unshare', ['unshare', '-rn', sys.executable, *sys.argv])
+subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 
 def interface(name, methods, signals=''):
     return Gio.DBusNodeInfo.new_for_xml('<node><interface name="' + name + '">' + ''.join(('<method name="' + method + '">' + ''.join(('<arg type="' + t + '" direction="in"/>' for t in ins)) + ''.join(('<arg type="' + t + '" direction="out"/>' for t in outs)) + '</method>' for method, ins, outs in methods)) + signals + '</interface></node>').interfaces[0]
@@ -26,27 +31,34 @@ with tempfile.TemporaryDirectory(prefix='luch-discovery-') as tmp:
     sock.listen()
     stale = socket.socket()
     stale.bind(('127.0.0.1', 0))
+    stale.listen(64)  # luchd leaves out of the list what takes no connection
     state['port'] = stale.getsockname()[1]
 
-    def tcp():
-        c, _ = sock.accept()
-        state['connections'] += 1
+    def serve(c):
         with c:
             f = c.makefile('rwb')
-            hello = json.loads(f.readline())
-            assert hello['t'] == 'hello'
+            line = f.readline()
+            if not line:
+                return  # only asked whether it is there
+            state['connections'] += 1
+            assert json.loads(line)['t'] == 'hello'
             f.write(json.dumps({'t': 'welcome', 'v': 0, 'id': rid, 'name': name}).encode() + b'\n')
             f.flush()
-            while True:
-                line = f.readline()
-                if not line:
-                    break
+            while line := f.readline():
                 msg = json.loads(line)
                 if msg['t'] == 'ping':
                     f.write(json.dumps({'t': 'pong', 'n': msg['n']}).encode() + b'\n')
                     f.flush()
                 if msg['t'] == 'bye':
                     break
+
+    def tcp():
+        while True:
+            try:
+                c, _ = sock.accept()
+            except OSError:
+                return  # closed: the test is over
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
     threading.Thread(target=tcp, daemon=True).start()
 
     def emit(path, dest, member):
@@ -106,37 +118,52 @@ with tempfile.TemporaryDirectory(prefix='luch-discovery-') as tmp:
                         return
                     time.sleep(0.025)
                 raise AssertionError('timed out')
-            wait(lambda: state['resolves'] == 1)
-            time.sleep(0.3)
+
+            def settled():
+                """Until no lookup has come for 4 s: a lookup is tried a few times, and the start looks twice."""
+                seen, at = state['resolves'], time.monotonic()
+                while time.monotonic() - at < 4:
+                    time.sleep(0.05)
+                    if state['resolves'] != seen:
+                        seen, at = state['resolves'], time.monotonic()
+                return seen
+            wait(lambda: state['resolves'] >= 1)
+            before = settled()
             assert call('Receivers')[0] == []
             state['fail'] = False
             for _ in range(8):
                 call('Refresh')
             wait(lambda: len(call('Receivers')[0]) == 1)
-            assert state['resolves'] == 2, state
+            # One under way, and one more for those that came meanwhile.
+            assert settled() <= before + 2, (before, state)
             assert state['connections'] == 0
-            print('PASS: initial timeout recovers on Refresh; concurrent refreshes share lookup; no TCP probing', flush=True)
+            print('PASS: initial timeout recovers on Refresh; concurrent refreshes share lookups; no handshake', flush=True)
             state['fail'] = True
+            before = state['resolves']
             call('Refresh')
-            wait(lambda: state['resolves'] == 3)
-            time.sleep(0.3)
+            wait(lambda: state['resolves'] > before)
+            settled()
             assert len(call('Receivers')[0]) == 1
             print('PASS: refresh timeout preserves known receiver', flush=True)
             if '--minute' in sys.argv:
                 state['fail'] = False
+                call('Picker', GLib.Variant('(b)', (True,)))
                 before = state['resolves']
                 print('Checking the 60-second automatic refresh…', flush=True)
                 wait(lambda: state['resolves'] > before, 70)
                 time.sleep(0.3)
                 assert len(call('Receivers')[0]) == 1
-                print('PASS: automatic refresh fires after one minute', flush=True)
+                print('PASS: an open list is refreshed after one minute', flush=True)
+                call('Picker', GLib.Variant('(b)', (False,)))
+                settled()
             state['fail'] = False
             old_port = state['port']
             state['port'] = sock.getsockname()[1]
             assert old_port != state['port']
             before = state['resolves']
             welcome = call('Connect', GLib.Variant('(s)', (rid,)))
-            assert json.loads(welcome[0])['id'] == rid and state['resolves'] == before + 1 and (state['connections'] == 1)
+            assert json.loads(welcome[0])['id'] == rid
+            assert state['resolves'] > before and state['connections'] == 1, (before, state)
             assert call('Receivers')[0][0][5] == state['port']
             call('Disconnect', GLib.Variant('(s)', (rid,)))
             print('PASS: Connect re-resolves service and performs handshake', flush=True)

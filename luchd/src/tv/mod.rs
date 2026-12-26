@@ -891,6 +891,10 @@ pub struct Tvs {
 
 /// A device not seen again for this long is gone (SSDP has no reliable bye; Avahi tells removals itself).
 const FORGET_AFTER: Duration = Duration::from_secs(200);
+/// How often renderers are searched for while a list is open.
+const SEARCH_EVERY: Duration = Duration::from_secs(60);
+/// The second search after a time without any: a renderer that answers neither is gone.
+const AGAIN: Duration = Duration::from_secs(5);
 
 impl Tvs {
     pub fn new() -> Arc<Tvs> {
@@ -1144,14 +1148,23 @@ impl Tvs {
     }
 }
 
-/// Keeps finding DLNA renderers: a search at start, every minute and on `refresh`.
+/// Keeps finding DLNA renderers: a search at start, on `refresh`, and every minute while a list is open
+/// (attention.rs).
 pub async fn search_renderers(
     tvs: Arc<Tvs>,
     target: ssdp::Target,
     on_change: impl Fn() + Send + Sync,
 ) {
     let http = reqwest::Client::new();
+    // When the searches one after another began: after a long time without any, a renderer not heard for as long is
+    // not gone, the first answer may only have been lost.
+    let mut began = Instant::now();
+    let mut last = tokio::time::Instant::now();
     loop {
+        if last.elapsed() > FORGET_AFTER {
+            began = Instant::now();
+        }
+        last = tokio::time::Instant::now();
         let mut changed = false;
         match ssdp::search(target, Duration::from_secs(2)).await {
             Ok(answers) => {
@@ -1165,12 +1178,14 @@ pub async fn search_renderers(
             }
             Err(e) => eprintln!("[luchd] SSDP search failed: {e}"),
         }
-        changed |= tvs.prune(Kind::Dlna);
+        if began.elapsed() >= AGAIN {
+            changed |= tvs.prune(Kind::Dlna);
+        }
         if changed {
             on_change();
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = crate::attention::get().turn(last, if began.elapsed() < AGAIN { AGAIN } else { SEARCH_EVERY }) => {}
             _ = tvs.refresh.notified() => {}
         }
     }

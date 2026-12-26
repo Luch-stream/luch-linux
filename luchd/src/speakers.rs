@@ -45,6 +45,7 @@ pub fn on() -> bool {
 /// Saved in ~/.config/luch/speakers; the sinks follow within a tick.
 pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
+    crate::attention::get().speakers(on);
     if let Ok(d) = crate::config_dir() {
         let _ = std::fs::write(d.join("speakers"), if on { "1" } else { "0" });
     }
@@ -56,6 +57,7 @@ pub fn restore() {
         .and_then(|d| std::fs::read_to_string(d.join("speakers")).ok())
         .is_some_and(|s| s.trim() == "1");
     ON.store(on, Ordering::Relaxed);
+    crate::attention::get().speakers(on);
 }
 
 // ---------- which sink a show records ----------

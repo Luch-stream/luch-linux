@@ -1,4 +1,5 @@
-//! Avahi owns service lifetimes. Resolve on announcements, once a minute, or on user request.
+//! Avahi owns service lifetimes. Resolve on announcements, once a minute while a list is open (attention.rs), or on
+//! user request.
 use super::*;
 use std::collections::HashSet;
 use tokio::{
@@ -346,9 +347,7 @@ impl Worker {
         let mut services = HashSet::new();
         let mut removed_during_scan = HashSet::new();
         let mut lookups = Lookups::default();
-        let mut minute = tokio::time::interval(REFRESH_EVERY);
-        minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        minute.tick().await;
+        let mut looked = Instant::now();
         loop {
             tokio::select! {
                 _ = async {
@@ -357,7 +356,13 @@ impl Worker {
                 } => {
                     if let Some((path, _)) = scan.take() { free_browser(&sys, &path).await; }
                 }
-                _ = async { tokio::select! { _ = minute.tick() => {}, _ = self.refresh.notified() => {} } } => {
+                _ = async {
+                    tokio::select! {
+                        _ = attention::get().turn(looked, REFRESH_EVERY) => {}
+                        _ = self.refresh.notified() => {}
+                    }
+                } => {
+                    looked = Instant::now();
                     // Enumerate PTRs again, including services whose first resolution timed out.
                     // An overlapping refresh shares the scan and all in-flight lookups.
                     if scan.is_none() {

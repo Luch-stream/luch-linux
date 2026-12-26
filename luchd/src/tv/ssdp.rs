@@ -88,16 +88,25 @@ pub(super) async fn discover(
         .filter(crate::find::scan::scannable)
         .map(|i| i.addr)
         .collect();
+    // The default route too (a LAN of a kind not known here), but never a modem's: no TV is there, and each search
+    // would keep it awake. A test's packet (TTL 0) leaves no machine.
+    let route = crate::lan_iface();
+    let by_default = target.ttl == 0 || route.is_empty() || !crate::find::lan::never(&route);
     let s = socket2::SockRef::from(&sock);
     for _ in 0..2 {
-        // An error on one interface leaves the others; only the default route's is fatal.
+        // An error on one interface leaves the others; the default route's is fatal where there is no other.
         for a in &lans {
             if s.set_multicast_if_v4(a).is_ok() {
                 let _ = sock.send_to(msg.as_bytes(), target.to).await;
             }
         }
-        let _ = s.set_multicast_if_v4(&std::net::Ipv4Addr::UNSPECIFIED);
-        sock.send_to(msg.as_bytes(), target.to).await?;
+        if by_default {
+            let _ = s.set_multicast_if_v4(&std::net::Ipv4Addr::UNSPECIFIED);
+            let sent = sock.send_to(msg.as_bytes(), target.to).await;
+            if lans.is_empty() {
+                sent?;
+            }
+        }
     }
     Ok(sock)
 }
