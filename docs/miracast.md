@@ -46,9 +46,19 @@ takes that way alone.
      the delay), but a sink offering 1080p30 and 720p30 with only the mandatory 640x480 at 60 gets 1080p30; 24 and
      25 fps modes are never taken. The capture and the encoder then run at the mode's rate. H.264 before H.265 for
      the same picture; CHP when a tuple offers it alone, CBP otherwise.
+   - What is offered (`proto::ladder`): the best first, the next one in the same session when the sink refuses M4.
+     A mirrored screen may start above the sink's own level: a sink that lists 1080p60 with level 4.0 or 4.1 (a
+     Huawei MateView) is offered it, H.264 up to Full HD, with the sink's level named, as Android does; then 1080p30;
+     then the choice above and the CEA sizes under it. A sink that hangs up on it before PLAY is connected again
+     with the next one. One that ends the session within 5 s of the first picture, or asks for 8 keyframes in its
+     first 10 s, ends that show: Wi-Fi Direct connects again by itself, MS-MICE says so. Any of these is noted in
+     `~/.config/luch/miracast-level` and the next shows start one lower; choosing a mode for the TV (`luchctl mode auto <TV>`) tries it afresh.
+     Photos and files stay within the level.
    - M4 SET_PARAMETER:
      - video: one tuple with one mode bit, as R1 or R2, whichever the mode came from;
-     - audio: LPCM 48 kHz stereo when the sink plays LPCM, else `AAC 00000001 00` with no sound sent;
+     - audio: LPCM 48 kHz stereo, or AAC-LC 48 kHz stereo at 128 kbit/s for a sink without LPCM, one known to need
+       it (`mateview-aac` below), or by choice: `luchctl audio format aac <TV>` (`pcm` for LPCM, `auto` back). AAC is
+       some 40 ms later. A sink with neither gets `AAC 00000001 00` named and no sound;
      - `wfd_presentation_URL` and `wfd_client_rtp_ports` (the sink's own port back);
      - `wfd_content_protection: none`;
      - `microsoft_latency_management_capability: low` for sinks that say they support it.
@@ -108,7 +118,7 @@ anything else.
 | LPCM | PID 0x1100, stream type 0x83, PES `private_stream_1` (0xBD) with 2 stuffing bytes, then WFD's 4-byte header `A0 06 00 11` and 10 ms of S16 big-endian stereo at 48 kHz (1920 bytes). PTS 900 apart, counted from the samples. PMT descriptor 0x83 |
 | RTP | payload type 33, 7 TS packets per datagram, one SSRC, sequence without gaps |
 | Rate | a constant rate, the mode's (60, or 30 or 50 as above): the capture repeats the last frame on a still screen, and a faster screen (120, 144 Hz) is paced down to it before encoding (`mirror::Pacer`, luch-kms `--max-fps`). luch-kms times the repeat from the previous picture's capture (a quarter frame early, as a flip, the cap keeping the rate), not from the end of its encode, so a still screen gets the full rate too (it got 48 a second at 1080p, 4.6 ms a picture). Padded with null packets up to 4 Mb/s |
-| AAC (hook) | for a sink without LPCM: stream type 0x0F on PID 0x1100, one ADTS frame per PES on stream 0xC0. `send::Sender::aac` takes the frames; no AAC encoder is wired in yet |
+| AAC | stream type 0x0F on PID 0x1100, one ADTS frame (1024 samples) per PES on stream 0xC0, made from the capture's PCM by FFmpeg (`cast_stream/aac.rs`) |
 
 Clock: the PCR is the computer's monotonic clock. A picture's PTS is its capture time on that clock plus a lead of
 100 ms. A capture that restarts (its running time back at zero) or jumps by more than 2 s is re-anchored, not passed
@@ -162,6 +172,7 @@ The rules that applied are listed in `Stats`.
 | `samsung-sec` | `SEC-` in the User-Agent, "samsung" in the name, or any `wfd_sec_*` parameter | `wfd_sec_low_latency_mode: on`, only after the TV sent a `wfd_sec_*` parameter itself (an unknown name makes other sinks refuse the request); `wfd_sec_view_mode: full` when it says `multi` | sway-miracast's Samsung sink notes |
 | `samsung-cbp` | the same | H.264 Constrained Baseline only | sway-miracast |
 | `microsoft-latency` | `microsoft_latency_management_capability` in M3 | ask `low` in M4 (under 50 ms in the sink) | MS-WFDPE 2.4 |
+| `mateview-aac` | "MateView" in the name | AAC before LPCM | a user's report: LPCM only crackled; AAC not yet heard on one |
 | `microsoft-adapter` | "microsoft" in the name or User-Agent | no M16: the adapter ends the session on one | fluxcast |
 
 Built into the session, for every sink:
@@ -192,8 +203,13 @@ Built into the session, for every sink:
 {"way": "miracast", "sink": "Living room TV", "agent": "SVDTZ6_5/SEC-UIBC3", "mode": "1920x1080p60",
  "codec": "H264 CBP level 4.2", "sound": "lpcm", "latency_mode": "wfd_sec_low_latency_mode on",
  "idr_requests": 1, "paused": false, "mbps": 6.4, "quirks": ["samsung-sec", "samsung-cbp"], "hdcp_offered": true,
- "uibc_offered": ["GENERIC", "HIDC"], "stream": {"frames": 3600, "idr": 2, "bytes": 48000000, "nulls": 21000, "audio_pes": 6000, "resyncs": 0}}
+ "uibc_offered": ["GENERIC", "HIDC"], "stream": {"frames": 3600, "idr": 2, "bytes": 48000000, "nulls": 21000, "audio_pes": 6000, "resyncs": 0,
+ "audio_ms": 60000, "loud_ms": 42000, "peak": 21000, "audio_slips": 0, "unsent": 0}}
 ```
+
+`audio_ms` is the sound the capture gave, `loud_ms` how much of it was not silence, `peak` its loudest sample (of
+32768). The log has the same in words 10 s into the picture, every five minutes and at the end, so a report of a
+silent TV shows whether sound was sent at all.
 
 ## Over Wi-Fi Direct
 
@@ -270,8 +286,8 @@ for both ways.
   - the sink's PAUSE and PLAY: stats say paused, PLAY asks for a keyframe.
 - `dtls.rs`: the PRF against its test vector, handshakes both ways agreeing on keys, a broken record or signature
   refused. `mice.rs`: the PIN hashes and PIN_CHALLENGE of MS-MICE 3.1.5.6.1 and 4.6 byte for byte.
-- The sender: a paused stream sends nothing and resumes at a keyframe; AAC frames laid out as ADTS PES with a
-  canned frame; a 144 Hz screen paced to 60 (`mirror::tests`).
+- The sender: a paused stream sends nothing and resumes at a keyframe; AAC frames laid out as ADTS PES,
+  and made from the capture's PCM in step with the picture; a 144 Hz screen paced to 60 (`mirror::tests`).
 - The sender over loopback: a second of 60 fps and sound keeps every timing rule; a restarted capture does not send
   the stream back in time.
 - Over Wi-Fi Direct (`p2p/session_tests.rs`): the fake wpa_supplicant and NetworkManager (`p2p/fake.rs`) glued to the
@@ -306,8 +322,7 @@ for both ways.
   goes in the clear. A sink that insists may show nothing; the first real PIN sink will tell.
 - **HDCP**: never; a sink that insists shows nothing. `hdcp_offered` says when a sink offers it.
 - **UIBC** (the TV's remote or touch back to the computer): not offered; `uibc_offered` shows what the sink has.
-- **AAC**: no encoder here (another branch brings AAC-LC); until then a sink without LPCM gets the picture only
-  (mirrored or a file's).
+- **AAC** and **1080p60 above the sink's level**: tested against the fake sink, not yet on a real TV.
 - **Files**: no subtitles drawn, the first sound track only, one speed; the volume is the TV's. The laser pointer and
   ink on slides are not drawn.
 - The TV's own mode changes (`microsoft_format_change_capability`) are not used.

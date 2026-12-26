@@ -278,7 +278,6 @@ impl Mux {
 
     /// One ADTS frame (its 7-byte header and one AAC-LC frame) as one PES on audio stream 0xC0, aligned so a sink
     /// finds the ADTS sync word at the start.
-    #[allow(dead_code)] // fed by Sender::aac, the AAC encoder's hook
     pub fn aac(&mut self, adts: &[u8], pts90: u64, out: &mut Vec<u8>) {
         let len = 3 + 5 + adts.len();
         let mut pes = Vec::with_capacity(6 + len);

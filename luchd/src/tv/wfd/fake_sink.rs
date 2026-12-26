@@ -34,6 +34,10 @@ pub struct Profile {
     pub samsung: bool,
     /// Refuses our M16 keep-alive (an LG does).
     pub refuses_keepalive: bool,
+    /// Refuses this many M4s before it takes one.
+    pub refuses_m4: usize,
+    /// Takes M4 and closes the connection instead of its SETUP.
+    pub closes_at_setup: bool,
     /// Set to ask for a PIN: this one is "on its screen" (MS-MICE's secure way).
     pub pin: Option<&'static str>,
     /// Its DTLS asks for our certificate too.
@@ -366,6 +370,7 @@ async fn rtsp(
         assert!(public.contains(m), "{m} missing from {public}");
     }
     // M3, then M4: what it asks and what it chooses.
+    let mut refuses_m4 = p.refuses_m4;
     let m4 = loop {
         let m = read(&mut s, &mut d, "M3").await;
         if !m.body.is_empty() {
@@ -408,6 +413,15 @@ async fn rtsp(
                 }
                 write(&mut s, ok(&m).body(body)).await;
             }
+            Some("SET_PARAMETER") if refuses_m4 > 0 => {
+                refuses_m4 -= 1;
+                let _ = seen.send(Seen::M4(Params::parse(&m.body)));
+                write(
+                    &mut s,
+                    Message::response(303, "See Other").header("CSeq", m.get("CSeq").unwrap()),
+                )
+                .await;
+            }
             Some("SET_PARAMETER") => break m,
             other => panic!("{other:?} instead of M3/M4"),
         }
@@ -423,6 +437,9 @@ async fn rtsp(
         Some("SETUP")
     );
     write(&mut s, ok(&m5)).await;
+    if p.closes_at_setup {
+        return;
+    }
     cseq += 1;
     write(
         &mut s,

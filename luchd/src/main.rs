@@ -1575,7 +1575,7 @@ impl Luch {
     async fn set_audio_format(&self, id: String, format: String) -> fdo::Result<()> {
         if format != "default" && !limits::AUDIO_FORMATS.contains(&format.as_str()) {
             return Err(fdo::Error::InvalidArgs(format!(
-                "sound format must be auto|opus|pcm|default, not {format}"
+                "sound format must be auto|opus|pcm|aac|default, not {format}"
             )));
         }
         if id.is_empty() || id == DEFAULT_FORMAT {
@@ -1604,7 +1604,7 @@ impl Luch {
     async fn set_default_audio_format(&self, format: String) -> fdo::Result<()> {
         if !limits::AUDIO_FORMATS.contains(&format.as_str()) {
             return Err(fdo::Error::InvalidArgs(format!(
-                "sound format must be auto|opus|pcm, not {format}"
+                "sound format must be auto|opus|pcm|aac, not {format}"
             )));
         }
         save_format(DEFAULT_FORMAT, &format)
@@ -3848,7 +3848,10 @@ impl Luch {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        let ours = tv::wfd::feed::ours();
+        let ours = tv::wfd::proto::Ours {
+            sound: tv::wfd::proto::SoundChoice::of(&format_choice(row)),
+            ..tv::wfd::feed::ours()
+        };
         let p2p_way = g.ways.iter().find(|o| o.over_p2p());
         if !w.over_p2p() {
             let d = self
@@ -9199,6 +9202,8 @@ async fn miracast_offer(
         max,
         fps: mirror::FPS,
         baseline_only: false,
+        above_level: Some(row.to_string()),
+        sound: tv::wfd::proto::SoundChoice::of(&format_choice(row)),
     };
     Ok((kind, kms, ours))
 }
@@ -9264,7 +9269,18 @@ async fn open_mice(
         None => tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
             .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?,
     };
-    match tv::wfd::open(Box::new(reach), ours, &d.name).await {
+    let opened = match tv::wfd::open(Box::new(reach), ours, &d.name).await {
+        // The picture above the sink's level did not take: noted, so this one asks for a lower one.
+        Err(e) if e.contains(tv::wfd::rtsp::LOWER) => {
+            eprintln!("[luchd] miracast {}: {e}", d.name);
+            match tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host) {
+                Ok(reach) => tv::wfd::open(Box::new(reach), ours, &d.name).await,
+                Err(e) => Err(format!("{}: {e}", d.name)),
+            }
+        }
+        r => r,
+    };
+    match opened {
         Ok(o) => Ok(o),
         // A sink set to ask for a PIN closes a plain invitation: the secure way, with the PIN it shows now.
         Err(e) if e.contains(tv::wfd::mice::REFUSED) => {
@@ -9587,7 +9603,7 @@ impl MiracastShow {
         } = self;
         let name = opened.name.clone();
         let mode = opened.neg.video.mode;
-        let audio = opened.neg.audio.then(|| {
+        let audio = (opened.neg.sound != tv::wfd::proto::Sound::None).then(|| {
             json!({"codec": limits::PCM, "rate": 48000, "channels": 2, "frame_ms": mirror::AUDIO_FRAME_MS})
         });
         let (left_tx, _) = mpsc::unbounded_channel::<String>();

@@ -586,6 +586,7 @@ all (`GetAudioFormat` says `default` for a receiver without its own).
 | `auto` (default) | the receiver's own order: the first of its welcome's `hw.audio` that luchd sends (Opus on Android and luch-recv, PCM on the iOS app) |
 | `opus` | Opus, 5 ms packets at 128 kbit/s: small, the network barely notices it |
 | `pcm` | raw 16-bit PCM, 48 kHz stereo, 5 ms frames (960 bytes): no encoder or decoder in the way, about 1.5 Mbit/s |
+| `aac` | Miracast TVs only: AAC-LC, about 40 ms later than `pcm` (LPCM there), for a TV that is silent or crackles; elsewhere as `auto` |
 
 A format the receiver does not play falls back to the best one it does, said in the log. A group's sound is one
 stream: the format of the receiver that leads (the first one with sound), when every member with sound plays it, else

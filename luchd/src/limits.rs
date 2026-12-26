@@ -6,9 +6,10 @@ use serde_json::{json, Value};
 pub const AUDIO_MODES: [&str; 4] = ["auto", "on", "off", "sync"];
 
 /// A person's choice of the sound's format: "auto" (the receiver's own order, best first), "opus" (small, the network
-/// barely notices it) or "pcm" (raw, no encoder or decoder in the way, about 1.5 Mbit/s). Per receiver also
+/// barely notices it), "pcm" (raw, no encoder or decoder in the way, about 1.5 Mbit/s) or "aac" (Miracast TVs
+/// only; a Luch receiver takes it as "auto"). Per receiver also
 /// "default": what is chosen for every receiver.
-pub const AUDIO_FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
+pub const AUDIO_FORMATS: [&str; 4] = ["auto", "opus", "pcm", "aac"];
 
 fn has(welcome: &Value, limit: &str) -> bool {
     welcome["limits"]["limits"]

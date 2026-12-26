@@ -18,6 +18,9 @@ pub const ALL: &str = "*";
 /// TVs noted as dropping frames at the full rate (`row=30`).
 const FPS_FILE: &str = "mirror-fps";
 
+/// Miracast TVs that did not take a picture above the level they name (`row=declared`).
+const LEVEL_FILE: &str = "miracast-level";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Latency,
@@ -86,7 +89,7 @@ pub fn mode(row: &str) -> Mode {
     Mode::of(&choice(row)).unwrap_or(Mode::Balance)
 }
 
-/// Saves a choice for a TV ("" or "*": for all).
+/// Saves a choice for a TV ("" or "*": for all). A TV noted as keeping to its level is tried above it once more.
 pub fn set(row: &str, choice: &str) -> Result<(), String> {
     if !CHOICES.contains(&choice) {
         return Err(format!(
@@ -95,6 +98,7 @@ pub fn set(row: &str, choice: &str) -> Result<(), String> {
     }
     let row = if row.is_empty() { ALL } else { row };
     crate::save_choice(FILE, row, choice);
+    unnote(LEVEL_FILE, row);
     Ok(())
 }
 
@@ -107,13 +111,39 @@ pub fn capped(row: &str) -> Option<u32> {
 
 /// Takes back what was noted about a TV (ForgetKnown).
 pub fn forget(row: &str) {
-    let mut all = crate::saved_choices(FPS_FILE);
+    unnote(FPS_FILE, row);
+    unnote(LEVEL_FILE, row);
+}
+
+fn unnote(file: &str, row: &str) {
+    let mut all = crate::saved_choices(file);
     if all.remove(row).is_some() {
         if let Ok(d) = crate::config_dir() {
             let text: String = all.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-            let _ = std::fs::write(d.join(FPS_FILE), text);
+            let _ = std::fs::write(d.join(file), text);
         }
     }
+}
+
+/// The tests' notes: never in the person's own directory.
+#[cfg(test)]
+static LEVELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a Miracast TV was noted as not taking a picture above the level it names.
+pub fn keeps_level(row: &str) -> bool {
+    #[cfg(test)]
+    return LEVELS.lock().unwrap().iter().any(|r| r == row);
+    #[cfg(not(test))]
+    crate::saved_choices(LEVEL_FILE).contains_key(row)
+}
+
+/// Notes the TV `ours` is for: from now on it gets only what its level carries (until SetMirrorMode for it, or ForgetKnown).
+pub fn note_level(ours: &crate::tv::wfd::proto::Ours) {
+    let Some(row) = &ours.above_level else { return };
+    #[cfg(test)]
+    LEVELS.lock().unwrap().push(row.clone());
+    #[cfg(not(test))]
+    crate::save_choice(LEVEL_FILE, row, "declared");
 }
 
 /// Notes a TV as taking `fps` from now on.

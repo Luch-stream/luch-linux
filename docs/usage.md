@@ -55,7 +55,8 @@ luchctl delay "Living room TV" 60         # a TV with Cast (no Luch app): its pl
 luchctl stop
 luchctl info                              # the receiver's Android and what works worse on it
 luchctl audio sync                        # sound: auto | on | off | sync (per receiver, remembered)
-luchctl audio format pcm                  # the sound as raw PCM (or opus | auto); `audio format pcm <r>`: one receiver
+luchctl audio format pcm                  # the sound as raw PCM (or opus | auto); `audio format pcm <r>`: one receiver;
+                                         # `audio format aac <r>`: a Miracast TV that is silent or crackles
 luchctl pair                              # type the code the TV shows; luchctl paired, luchctl forget <tv>
 luchctl pair 1234                         # the code of the AirPlay TV waiting for one (or: pair <tv> <code>)
 luchctl pair <tv>                         # an AirPlay TV asking for its password: asked for here, unechoed
