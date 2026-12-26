@@ -119,6 +119,8 @@ pub struct Opened {
     pub sender: Arc<send::Sender>,
     /// The sink's name, for the log and the stats.
     pub name: String,
+    /// What was offered: a picture above the sink's level that does not take is noted by it.
+    pub ours: proto::Ours,
     /// How often M16 goes out (`rtsp::KEEPALIVE`; shorter in the tests).
     pub keepalive: Duration,
 }
@@ -165,6 +167,7 @@ pub async fn open(
             reach,
             sender,
             name: name.to_string(),
+            ours: ours.clone(),
             keepalive: rtsp::KEEPALIVE,
         }),
         Err(e) => {
@@ -212,30 +215,39 @@ async fn agree(
     let mut conn = rtsp::Conn::new(stream).map_err(|e| e.to_string())?;
     conn.server_port = rtp_sock.local_addr().map_err(|e| e.to_string())?.port();
     let mut neg = rtsp::negotiate(&mut conn, ours, name, local).await?;
-    if let Some(port) = conn.await_setup().await? {
+    let above = neg.video.above_level();
+    let lower = |e: String| {
+        if above {
+            rtsp::above_failed(ours, &e)
+        } else {
+            e
+        }
+    };
+    if let Some(port) = conn.await_setup().await.map_err(lower)? {
         neg.rtp.set_port(port);
     }
-    conn.await_play().await?;
+    conn.await_play().await.map_err(lower)?;
     let knobs = send::Knobs {
         video: ts::VideoInfo {
             codec: neg.video.codec,
             profile: neg.video.profile,
             level: neg.video.level,
         },
-        audio: neg.audio,
-        aac: false,
+        audio: neg.sound == proto::Sound::Lpcm,
+        aac: neg.sound == proto::Sound::Aac,
         lead_us: neg.quirks.lead_ms as u64 * 1000,
         floor_kbps: neg.quirks.floor_kbps,
     };
     let sender =
         Arc::new(send::Sender::open(rtp_sock, neg.rtp, knobs).map_err(|e| format!("RTP: {e}"))?);
     eprintln!(
-        "[luchd] miracast {name} ({}): {} {:?} level {}, sound {}, quirks {:?}",
+        "[luchd] miracast {name} ({}): {} {:?} level {}{}, sound {}, quirks {:?}",
         neg.agent,
         neg.video.mode,
         neg.video.codec,
         neg.video.level,
-        if neg.audio { "LPCM" } else { "none" },
+        if above { " (the mode needs more)" } else { "" },
+        neg.sound.as_str(),
         neg.rules
     );
     // The sink's whole M3 answer: what a new golden test or quirk is made from.
@@ -256,6 +268,30 @@ fn latency_mode(o: &Opened, sec_on: bool) -> &'static str {
     }
 }
 
+/// A sink that gives up on a picture above its level does so this soon after the first one.
+const AT_ONCE: Duration = Duration::from_secs(5);
+/// This many keyframe requests within `DECODES` of the first picture: the sink decodes nothing of it.
+const UNDECODED: u64 = 8;
+const DECODES: Duration = Duration::from_secs(10);
+
+/// Whether the sink ended a session whose picture is above its level as soon as pictures came.
+fn above_at_once(o: &Opened, began: Option<(Instant, u64)>) -> bool {
+    o.neg.video.above_level()
+        && o.sender
+            .counters
+            .frames
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        && began.is_none_or(|(at, _)| at.elapsed() < AT_ONCE)
+}
+
+/// Whether the sink keeps asking for keyframes at the start of a picture above its level.
+fn above_undecoded(o: &Opened, began: Option<(Instant, u64)>, requests: u64) -> bool {
+    o.neg.video.above_level()
+        && began
+            .is_some_and(|(at, before)| at.elapsed() < DECODES && requests >= before + UNDECODED)
+}
+
 /// Runs the session until either side ends it: answers the mirroring session's `start` with a `ready`, turns the
 /// sink's keyframe requests into `keyframe` events and its end into a `stop`, sends keep-alives, and the sink's
 /// numbers each second as the receiver's `stats`. Returns why it ended.
@@ -273,20 +309,31 @@ pub async fn serve(
     let mut last_bytes = 0u64;
     let uri = "rtsp://localhost/wfd1.0";
     let mut by_sink = true;
+    // When the first picture went, and the sink's keyframe requests by then.
+    let mut began: Option<(Instant, u64)> = None;
+    let mut seconds = 0u32;
+    let has_sound = o.neg.sound != proto::Sound::None;
     let why = loop {
         tokio::select! {
             r = o.conn.readable() => {
                 if let Err(e) = r {
-                    break e;
+                    break if above_at_once(&o, began) { rtsp::above_failed(&o.ours, &e) } else { e };
                 }
                 let mut ended = None;
                 for h in o.conn.take_heard() {
                     match h {
                         rtsp::Heard::Idr => {
                             idr_requests += 1;
+                            if above_undecoded(&o, began, idr_requests) {
+                                ended = Some(rtsp::above_failed(&o.ours, "the sink keeps asking for keyframes"));
+                            }
                             let _ = events.send(json!({"t": "keyframe"}));
                         }
-                        rtsp::Heard::Teardown => ended = Some(SINK_ENDED.to_string()),
+                        rtsp::Heard::Teardown => ended = Some(if above_at_once(&o, began) {
+                            rtsp::above_failed(&o.ours, SINK_ENDED)
+                        } else {
+                            SINK_ENDED.to_string()
+                        }),
                         rtsp::Heard::Set(p) => {
                             eprintln!("[luchd] miracast {}: the sink set {:?}", o.name, p.0);
                             // A Samsung in Multi View shows us in a corner until asked for the whole screen.
@@ -362,6 +409,16 @@ pub async fn serve(
                     }
                 }
                 let stream = o.sender.stats();
+                if began.is_none() && stream["frames"].as_u64() > Some(0) {
+                    began = Some((Instant::now(), idr_requests));
+                }
+                // The sound in the log 10 s into the picture, then every five minutes.
+                if began.is_some() && has_sound {
+                    seconds += 1;
+                    if seconds % 300 == 10 {
+                        eprintln!("[luchd] miracast {}: sound {}: {}", o.name, o.neg.sound.as_str(), o.sender.sound_line());
+                    }
+                }
                 let bytes = stream["bytes"].as_u64().unwrap_or(0);
                 let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
                 last_bytes = bytes;
@@ -371,7 +428,7 @@ pub async fn serve(
                     "mode": v.mode.to_string(),
                     "codec": format!("{:?} {} level {}.{}", v.codec, if v.profile == proto::CBP { "CBP" } else { "CHP" },
                                      v.level / 10, v.level % 10),
-                    "sound": if o.neg.audio { "lpcm" } else { "none" },
+                    "sound": o.neg.sound.as_str(),
                     "latency_mode": latency_mode(&o, sec_on), "idr_requests": idr_requests,
                     "paused": o.sender.paused(),
                     "mbps": (mbps * 10.0).round() / 10.0, "quirks": o.neg.rules, "stream": stream,
@@ -383,6 +440,14 @@ pub async fn serve(
             }
         }
     };
+    if has_sound {
+        eprintln!(
+            "[luchd] miracast {}: sound {} in all: {}",
+            o.name,
+            o.neg.sound.as_str(),
+            o.sender.sound_line()
+        );
+    }
     // Our end: the TEARDOWN trigger, then the sink's TEARDOWN (a moment at most), then the link.
     if !by_sink {
         let m = Message::request("SET_PARAMETER", uri).body("wfd_trigger_method: TEARDOWN\r\n");

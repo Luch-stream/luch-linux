@@ -199,5 +199,6 @@ test('the sound format has its three choices in every language, and luchd takes 
     }
     assert.match(ext, /for \(const each of \['auto', 'opus', 'pcm'\]\)/);
     const limits = readFileSync(new URL('../../luchd/src/limits.rs', import.meta.url), 'utf8');
-    assert.match(limits, /AUDIO_FORMATS: \[&str; 3\] = \["auto", "opus", "pcm"\]/);
+    // "aac" is for one Miracast TV (`luchctl audio format aac <TV>`), not a choice for all.
+    assert.match(limits, /AUDIO_FORMATS: \[&str; 4\] = \["auto", "opus", "pcm", "aac"\]/);
 });

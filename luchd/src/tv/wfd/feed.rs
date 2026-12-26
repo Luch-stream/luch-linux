@@ -45,6 +45,8 @@ pub fn ours() -> super::proto::Ours {
         max: (1920, 1080),
         fps: crate::mirror::FPS,
         baseline_only: true,
+        above_level: None,
+        sound: super::proto::SoundChoice::Auto,
     }
 }
 

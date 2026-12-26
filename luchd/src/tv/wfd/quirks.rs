@@ -38,6 +38,8 @@ pub struct Quirks {
     pub ms_low_latency: bool,
     /// H.264 Constrained Baseline even where the sink names High too.
     pub baseline_only: bool,
+    /// AAC before LPCM where the sink plays both.
+    pub aac_first: bool,
     /// How far PTS run ahead of the PCR (ms).
     pub lead_ms: u32,
     /// The least TS rate, padded with null packets (kbit/s).
@@ -53,6 +55,7 @@ impl Default for Quirks {
             sec_full_view: false,
             ms_low_latency: false,
             baseline_only: false,
+            aac_first: false,
             lead_ms: 100,
             floor_kbps: 4_000,
         }
@@ -109,6 +112,13 @@ pub const RULES: &[Rule] = &[
             q.keepalive = false;
             q.ms_low_latency = true;
         },
+    },
+    Rule {
+        // A Huawei MateView lists LPCM and AAC; with our LPCM its speakers only crackled (a user's report,
+        // 2026-12-25). Android sends AAC to every sink that takes it. Not yet heard with our AAC.
+        name: "mateview-aac",
+        when: |s| s.says("MateView"),
+        then: |q| q.aac_first = true,
     },
 ];
 

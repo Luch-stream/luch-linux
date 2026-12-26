@@ -94,6 +94,8 @@ pub(crate) fn h264_only() -> Ours {
         max: (1920, 1080),
         fps: 60,
         baseline_only: false,
+        above_level: None,
+        sound: proto::SoundChoice::Auto,
     }
 }
 
@@ -226,6 +228,145 @@ fn microsofts_example_gets_the_one_mode_it_has_and_low_latency() {
         ..Default::default()
     });
     assert!(!q.keepalive);
+}
+
+/// A Huawei MateView 28's M3 (a user's report, 0.8.1): 1080p60 listed, with level 4.1, which ends at 1080p30.
+pub(crate) const MATEVIEW: &[(&str, &str)] = &[
+    (
+        "wfd_video_formats",
+        "38 01 01 08 000029E0 00000000 00000000 02 0000 0000 13 0780 0438",
+    ),
+    ("wfd_audio_codecs", "LPCM 00000003 02, AAC 00000003 00"),
+    ("wfd_content_protection", "none"),
+];
+
+fn ladder(caps: &[(&str, &str)], ours: &Ours, failed: bool) -> Vec<String> {
+    let p = params(caps);
+    let r1 = p.get("wfd_video_formats").and_then(proto::video_formats);
+    let r2 = p
+        .get("wfd2_video_formats")
+        .and_then(proto::wfd2_video_formats);
+    proto::ladder(r1.as_ref(), r2.as_ref(), ours, failed)
+        .iter()
+        .map(|c| format!("{} {}", c.mode, c.level))
+        .collect()
+}
+
+fn for_row(row: &str) -> Ours {
+    Ours {
+        above_level: Some(row.into()),
+        ..h264_only()
+    }
+}
+
+#[test]
+fn a_mode_listed_above_the_sinks_level_goes_first_and_the_lower_ones_after() {
+    let tv = for_row("ladder");
+    let all = ["1920x1080p60 41", "1920x1080p30 40", "1280x720p60 32"];
+    assert_eq!(ladder(MATEVIEW, &tv, false), all);
+    assert_eq!(ladder(MATEVIEW, &tv, true), all[1..]);
+    // Stills and files stay within the level.
+    assert_eq!(ladder(MATEVIEW, &h264_only(), false), all[2..]);
+    // The others start as before.
+    assert_eq!(ladder(SAMSUNG, &tv, false)[0], "1920x1080p60 42",);
+    assert_eq!(ladder(ROKU, &tv, false)[0], "1920x1080p60 42");
+    assert_eq!(ladder(XGIMI_MOGO4, &tv, false)[0], "1920x1080p30 40");
+    // A small adapter that lists everything beside level 3.1 is believed.
+    let small = [(
+        "wfd_video_formats",
+        "00 00 01 01 0001ffff 00000000 00000000 00 0000 0000 00 none none",
+    )];
+    assert_eq!(ladder(&small, &tv, false)[0], "1280x720p30 31");
+}
+
+#[test]
+fn the_sound_is_lpcm_unless_the_person_or_the_sink_wants_aac() {
+    use proto::{sound, Sound, SoundChoice as C};
+    let both = proto::audio_codecs("LPCM 00000003 02, AAC 00000003 00");
+    let lpcm = proto::audio_codecs("LPCM 00000002 00");
+    let aac = proto::audio_codecs("AAC 00000001 00");
+    assert_eq!(sound(&both, C::Auto, false, true), Sound::Lpcm);
+    assert_eq!(sound(&both, C::Auto, true, true), Sound::Aac);
+    assert_eq!(sound(&both, C::Lpcm, true, true), Sound::Lpcm);
+    assert_eq!(sound(&both, C::Aac, false, true), Sound::Aac);
+    assert_eq!(sound(&both, C::Aac, true, false), Sound::Lpcm, "no encoder");
+    assert_eq!(sound(&lpcm, C::Aac, true, true), Sound::Lpcm);
+    assert_eq!(sound(&aac, C::Lpcm, false, true), Sound::Aac);
+    assert_eq!(sound(&aac, C::Auto, false, false), Sound::None);
+    let (q, rules) = quirks::of(&quirks::Sink {
+        name: "MateView 28-1234".into(),
+        caps: params(MATEVIEW),
+        ..Default::default()
+    });
+    assert!(q.aac_first);
+    assert_eq!(rules, ["mateview-aac"]);
+}
+
+#[tokio::test]
+async fn a_sink_that_refuses_the_picture_above_its_level_gets_the_next_one() {
+    let mut p = profile("", MATEVIEW);
+    p.refuses_m4 = 1;
+    let mut sink = FakeSink::start(p).await;
+    let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    let ours = for_row("refuses");
+    let o = open(Box::new(reach), &ours, "MateView 28").await.unwrap();
+    let mut asked = Vec::new();
+    while asked.len() < 2 {
+        if let Seen::M4(m) = sink.until(|s| matches!(s, Seen::M4(_))).await {
+            asked.push(m.get("wfd_video_formats").unwrap().to_string());
+            assert_eq!(m.get("wfd_audio_codecs"), Some(proto::AAC_48K));
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            "00 00 01 08 00000100 00000000 00000000 00 0000 0000 00 none none",
+            "00 00 01 04 00000080 00000000 00000000 00 0000 0000 00 none none",
+        ]
+    );
+    assert_eq!(o.neg.video.mode.to_string(), "1920x1080p30");
+    assert!(crate::modes::keeps_level("refuses"));
+}
+
+#[tokio::test]
+async fn a_sink_that_gives_up_on_the_picture_above_its_level_is_asked_lower_next_time() {
+    let ours = for_row("gives-up");
+    let mut p = profile("", MATEVIEW);
+    p.closes_at_setup = true;
+    let sink = FakeSink::start(p).await;
+    let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    let Err(e) = open(Box::new(reach), &ours, "Monitor").await else {
+        panic!("it opened")
+    };
+    assert!(e.contains(super::rtsp::LOWER), "{e}");
+    let sink = FakeSink::start(profile("", MATEVIEW)).await;
+    let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    let o = open(Box::new(reach), &ours, "Monitor").await.unwrap();
+    assert_eq!(o.neg.video.mode.to_string(), "1920x1080p30");
+}
+
+/// A teardown as soon as pictures came is the picture's fault, one before any picture is not.
+#[tokio::test]
+async fn a_teardown_right_after_the_first_picture_above_the_level_is_noted() {
+    for (row, picture) in [("tears-down", true), ("no-picture", false)] {
+        let mut sink = FakeSink::start(profile("", MATEVIEW)).await;
+        let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+        let o = open(Box::new(reach), &for_row(row), "Monitor")
+            .await
+            .unwrap();
+        assert_eq!(o.neg.video.mode.to_string(), "1920x1080p60");
+        sink.until(|s| *s == Seen::Playing).await;
+        if picture {
+            o.sender.video(&au(true, 100), true, 1_000_000);
+        }
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, _ev) = broadcast::channel(64);
+        let session = tokio::spawn(serve(o, cmd_rx, ev_tx));
+        sink.todo.send(Do::Teardown).unwrap();
+        let why = session.await.unwrap();
+        assert_eq!(super::ordinary_end(&why), !picture, "{why}");
+        assert_eq!(crate::modes::keeps_level(row), picture);
+    }
 }
 
 /// An XGIMI MoGo 4's M3 (seen live, over Wi-Fi Direct): 1080p30 and 720p30, and at 60 only the mandatory 640x480.
@@ -478,36 +619,69 @@ fn aac_frames_go_as_adts_on_the_audio_pid() {
     assert_eq!(t.audio[1].pts - t.audio[0].pts, 1920);
 }
 
+/// The capture's PCM goes out as ADTS frames 1024 samples apart, in step with the picture, and is counted.
 #[test]
-fn the_aac_hook_sends_frames_only_when_the_session_chose_aac() {
+fn the_captures_pcm_goes_as_aac_when_the_session_chose_it() {
     let (s, rx) = sender(Knobs {
         audio: false,
         aac: true,
         ..knobs()
     });
+    // The sound first: the picture's time must not move with the encoder's delay.
+    let tone = |i: usize| -> Vec<u8> {
+        (0..240)
+            .flat_map(|n| {
+                let v = (((i * 240 + n) as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin()
+                    * 8000.0) as i16;
+                [v.to_le_bytes(), v.to_le_bytes()].concat()
+            })
+            .collect()
+    };
+    s.audio(&tone(0), 1_000_000);
     s.video(&au(true, 100), true, 1_000_000);
-    for i in 0..5u64 {
-        s.aac(
-            &adts(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]),
-            1_000_000 + i * 21_333,
-        );
+    for i in 1..40 {
+        s.audio(&tone(i), 1_000_000 + i as u64 * 5_000);
     }
     s.video(&au(false, 10), false, 1_016_667);
     let t = fake_sink::capture(&rx, |_| false);
     assert!(t.errors.is_empty(), "{:?}", t.errors);
-    assert_eq!(t.audio.len(), 5);
+    assert!((7..=9).contains(&t.audio.len()), "{}", t.audio.len());
     assert!(t.audio.iter().all(|a| a.payload[..2] == [0xff, 0xf1]));
-    // A session that chose LPCM takes no AAC.
-    let (lpcm_only, rx2) = sender(knobs());
-    lpcm_only.aac(&adts(&[0]), 1_000_000);
+    for w in t.audio.windows(2) {
+        assert!((1919..=1921).contains(&(w[1].pts - w[0].pts)));
+    }
+    // The second frame starts at the first sample, which was captured with the first picture.
+    let off = t.audio[1].pts.abs_diff(t.video[0].pts);
+    assert!(off < 900, "{off} ticks between sound and picture");
+    let st = s.stats();
     assert_eq!(
-        lpcm_only
-            .counters
-            .audio_pes
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
+        (st["audio_ms"].as_u64(), st["audio_slips"].as_u64()),
+        (Some(200), Some(0))
     );
-    drop(rx2);
+    assert!(st["loud_ms"].as_u64() > Some(190) && st["peak"].as_u64() > Some(7_900));
+    assert!(s.sound_line().contains("not silent"), "{}", s.sound_line());
+}
+
+/// The capture started again on another clock: the sound left in the encoder does not pull the stream back.
+#[test]
+fn aac_survives_a_capture_started_again() {
+    let (s, rx) = sender(Knobs {
+        audio: false,
+        aac: true,
+        ..knobs()
+    });
+    for t0 in [1_000_000u64, 900_000_000] {
+        s.video(&au(true, 100), true, t0);
+        for i in 0..40u64 {
+            s.audio(&[0u8; 960], t0 + i * 5_000);
+        }
+    }
+    s.video(&au(false, 10), false, 900_200_000);
+    assert_eq!(s.stats()["resyncs"], 1);
+    assert_eq!(s.stats()["peak"], 0);
+    assert!(s.sound_line().contains("silence"));
+    let t = fake_sink::capture(&rx, |_| false);
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
 }
 
 #[test]
@@ -780,6 +954,8 @@ pub(crate) fn profile(agent: &'static str, caps: &[(&'static str, &'static str)]
         refuses_unknown: false,
         samsung: false,
         refuses_keepalive: false,
+        refuses_m4: 0,
+        closes_at_setup: false,
         pin: None,
         ask_cert: false,
         denies: false,
@@ -846,7 +1022,10 @@ async fn a_samsung_over_mice_plays_asks_for_a_keyframe_and_is_torn_down() {
         Some("low")
     );
     sink.until(|s| *s == Seen::Playing).await;
-    assert_eq!((o.neg.video.profile, o.neg.audio), (CBP, true));
+    assert_eq!(
+        (o.neg.video.profile, o.neg.sound),
+        (CBP, proto::Sound::Lpcm)
+    );
     assert_eq!(o.profile(), Some("constrained_baseline"));
 
     let media = o.sender.clone();

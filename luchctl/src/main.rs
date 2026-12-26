@@ -165,7 +165,7 @@ trait Luch1 {
 
 const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|screen|dashboard|stop|records] | list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor[:NAME]|window[:XID]|virtual] [--way airplay|cast|...] | screens | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
-                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
+                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm|aac [r]|default <r>] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | camera [list] | camera enable [phone] [camera|mic] [WxH] [<n>fps] [front|back|lens=<id>] | camera disable|start|stop|state [phone]
@@ -217,7 +217,7 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
        audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
-       order. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
+       order; aac: for a Miracast TV that is silent or crackles. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
        mode: what mirroring to a TV without Luch (Cast, Miracast) leans to: latency (the least delay: Full HD, the
        shortest buffer), quality (4K where the TV takes it, a longer buffer, always 60 fps) or balance; auto is the
        balance. Alone it is the one for every TV; with a receiver, that one's own
@@ -265,7 +265,7 @@ const LAB_STEPS: &str =
   luchctl latency off   when done";
 
 const AUDIO: [&str; 4] = ["auto", "on", "off", "sync"];
-const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
+const FORMATS: [&str; 4] = ["auto", "opus", "pcm", "aac"];
 const MODES: [&str; 4] = ["auto", "latency", "balance", "quality"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
@@ -1261,7 +1261,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             .map_err(e)?,
         ["audio", "format", ..] => {
             return Err(
-                "audio format auto|opus|pcm [receiver], or audio format default <receiver>".into(),
+                "audio format auto|opus|pcm|aac [receiver], or audio format default <receiver>"
+                    .into(),
             )
         }
         ["mode"] => {
@@ -3556,12 +3557,18 @@ mod tests {
             .await
             .unwrap();
         luchctl(&["audio", "format"]).await.unwrap();
-        assert!(luchctl(&["audio", "format", "aac"]).await.is_err());
+        luchctl(&["audio", "format", "aac", "tv"]).await.unwrap();
+        assert!(luchctl(&["audio", "format", "mp3"]).await.is_err());
         assert!(luchctl(&["audio", "format", "default"]).await.is_err());
         let set = |i: &str, f: &str| (i.to_string(), f.to_string());
         assert_eq!(
             formats.lock().unwrap().as_slice(),
-            [set("", "pcm"), set("tv", "opus"), set("tv", "default")]
+            [
+                set("", "pcm"),
+                set("tv", "opus"),
+                set("tv", "default"),
+                set("tv", "aac")
+            ]
         );
     }
 

@@ -5,5 +5,5 @@
   "shell-version": ["46", "47", "48", "49", "50", "51"],
   "url": "https://github.com/Luch-stream/luch-linux",
   "gettext-domain": "luch@toxblh.github.io",
-  "version-name": "0.8.1"
+  "version-name": "0.8.2"
 }

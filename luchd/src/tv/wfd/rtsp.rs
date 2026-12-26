@@ -18,6 +18,7 @@ use tokio::{
 
 use super::proto::{self, Message, Params};
 use super::quirks::{self, Quirks};
+use crate::{modes, tv::cast_stream::aac};
 
 /// What we tell the sink our methods are (M2).
 pub const PUBLIC: &str =
@@ -296,12 +297,22 @@ impl Conn {
     }
 }
 
+/// In the reason of a session that ended over a picture above the sink's own level: opened again, it is offered a
+/// lower one.
+pub const LOWER: &str = "a lower picture goes next";
+
+/// Notes that the picture above the sink's level did not take; the failure's words.
+pub fn above_failed(ours: &proto::Ours, why: &str) -> String {
+    modes::note_level(ours);
+    format!("{why}: {LOWER}")
+}
+
 /// What both sides agreed on, up to PLAY.
 #[derive(Clone, Debug)]
 pub struct Negotiated {
     pub video: proto::Choice,
-    /// LPCM 48 kHz stereo goes to the sink (it plays it).
-    pub audio: bool,
+    /// The sound that goes to the sink, 48 kHz stereo.
+    pub sound: proto::Sound,
     /// Where the RTP goes.
     pub rtp: SocketAddr,
     pub quirks: Quirks,
@@ -361,62 +372,76 @@ pub async fn negotiate(
         baseline_only: ours.baseline_only || q.baseline_only,
         ..ours.clone()
     };
-    let video = proto::choose(r1.as_ref(), r2.as_ref(), &ours).ok_or_else(|| {
-        format!(
+    let failed = ours.above_level.as_deref().is_some_and(modes::keeps_level);
+    let ladder = proto::ladder(r1.as_ref(), r2.as_ref(), &ours, failed);
+    if ladder.is_empty() {
+        return Err(format!(
             "no picture both sides have (the sink: {})",
             caps.get("wfd_video_formats").unwrap_or("none")
-        )
-    })?;
+        ));
+    }
     let rtp_ports = caps
         .get("wfd_client_rtp_ports")
         .ok_or("the sink gave no RTP port (wfd_client_rtp_ports)")?
         .to_string();
     let rtp_port = proto::rtp_port(&rtp_ports)
         .ok_or_else(|| format!("no UDP port for RTP in {rtp_ports:?}"))?;
-    // The sink's sound list in the format that answered: R2's when we speak R2 to it.
-    let sound_list = if video.r2 {
-        caps.get("wfd2_audio_codecs")
-            .or(caps.get("wfd_audio_codecs"))
-    } else {
-        caps.get("wfd_audio_codecs")
-    };
-    let audio = sound_list.is_some_and(|s| proto::plays_lpcm(&proto::audio_codecs(s)));
-
-    // M4: one choice of each. A Samsung ends the session after SETUP without wfd_content_protection and a sound codec.
-    let mut m4 = Params::default();
-    let sound = if audio {
-        proto::LPCM_48K
-    } else {
-        proto::NO_SOUND
-    };
-    if video.r2 {
-        m4 = m4
-            .set("wfd2_video_formats", video.m4())
-            .set("wfd2_audio_codecs", sound);
-    } else {
-        m4 = m4
-            .set("wfd_video_formats", video.m4())
-            .set("wfd_audio_codecs", sound);
-    }
-    m4 = m4
-        .set(
-            "wfd_presentation_URL",
-            format!("rtsp://{local}/wfd1.0/streamid=0 none"),
-        )
-        .set("wfd_client_rtp_ports", rtp_ports.clone())
-        .set("wfd_content_protection", "none");
-    if q.ms_low_latency && caps.has("microsoft_latency_management_capability") {
-        m4 = m4.set("microsoft_latency_management_capability", "low");
-    }
-    let r = c
-        .request(Message::request("SET_PARAMETER", URI).body(m4.body()))
-        .await?;
-    if r.code() != Some(200) {
-        return Err(format!(
+    // M4: one choice of each, the best first; a sink that refuses one is offered the next.
+    let mut refused = String::new();
+    let mut agreed = None;
+    for video in ladder {
+        // The sink's sound list in the format that answered: R2's when we speak R2 to it.
+        let sound_list = if video.r2 {
+            caps.get("wfd2_audio_codecs")
+                .or(caps.get("wfd_audio_codecs"))
+        } else {
+            caps.get("wfd_audio_codecs")
+        };
+        let sound = proto::sound(
+            &proto::audio_codecs(sound_list.unwrap_or("none")),
+            ours.sound,
+            q.aac_first,
+            aac::available(),
+        );
+        let (formats, codecs) = if video.r2 {
+            ("wfd2_video_formats", "wfd2_audio_codecs")
+        } else {
+            ("wfd_video_formats", "wfd_audio_codecs")
+        };
+        // A Samsung ends the session after SETUP without wfd_content_protection and a sound codec.
+        let mut m4 = Params::default()
+            .set(formats, video.m4())
+            .set(codecs, sound.m4())
+            .set(
+                "wfd_presentation_URL",
+                format!("rtsp://{local}/wfd1.0/streamid=0 none"),
+            )
+            .set("wfd_client_rtp_ports", rtp_ports.clone())
+            .set("wfd_content_protection", "none");
+        if q.ms_low_latency && caps.has("microsoft_latency_management_capability") {
+            m4 = m4.set("microsoft_latency_management_capability", "low");
+        }
+        let above = video.above_level();
+        let r = c
+            .request(Message::request("SET_PARAMETER", URI).body(m4.body()))
+            .await
+            .map_err(|e| if above { above_failed(&ours, &e) } else { e })?;
+        if r.code() == Some(200) {
+            agreed = Some((video, sound));
+            break;
+        }
+        if above {
+            modes::note_level(&ours);
+        }
+        refused = format!(
             "the sink refused our choice (M4: {}): {:?}",
             video.mode, r.start
-        ));
+        );
+        eprintln!("[luchd] miracast {name}: {refused}");
     }
+    let Some((video, sound)) = agreed else {
+        return Err(refused);
+    };
     // M5: the sink is to send SETUP now.
     let r = c
         .request(Message::request("SET_PARAMETER", URI).body("wfd_trigger_method: SETUP\r\n"))
@@ -429,7 +454,7 @@ pub async fn negotiate(
     }
     Ok(Negotiated {
         video,
-        audio,
+        sound,
         rtp: SocketAddr::new(c.peer.ip(), rtp_port),
         quirks: q,
         rules,

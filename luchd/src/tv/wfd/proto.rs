@@ -580,6 +580,30 @@ pub struct Ours {
     pub fps: u32,
     /// Prefer CBP even where the sink takes CHP (a quirk of the sink, or of this GPU).
     pub baseline_only: bool,
+    /// The TV's row, whose picture may first be tried above the level the sink names (`ladder`); None never tries.
+    pub above_level: Option<String>,
+    /// The sound the person chose.
+    pub sound: SoundChoice,
+}
+
+/// The sound a person chose for a Miracast sink (SetAudioFormat).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoundChoice {
+    #[default]
+    Auto,
+    Lpcm,
+    Aac,
+}
+
+impl SoundChoice {
+    /// From SetAudioFormat's word; Opus is no sound of Miracast's.
+    pub fn of(format: &str) -> SoundChoice {
+        match format {
+            "pcm" => SoundChoice::Lpcm,
+            "aac" => SoundChoice::Aac,
+            _ => SoundChoice::Auto,
+        }
+    }
 }
 
 /// The format chosen for the session.
@@ -596,6 +620,15 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// The mode needs a higher level than the one named (a sink that lists 1080p60 and level 4.1).
+    pub fn above_level(&self) -> bool {
+        needed_level(self.codec, &self.mode) > self.level
+    }
+
+    fn pixels(&self) -> u64 {
+        self.mode.width as u64 * self.mode.height as u64
+    }
+
     /// The value for M4: R1 `wfd_video_formats` or R2 `wfd2_video_formats`, one tuple with one mode bit.
     pub fn m4(&self) -> String {
         let bit = 1u64 << self.mode.bit;
@@ -635,21 +668,76 @@ pub const MIN_FPS: u32 = 30;
 /// the mandatory 640x480 gets 1080p30; 720p60 is still taken over 1080p30). H.265 only where it gives a bigger
 /// picture than H.264 does (the 4K sinks), CHP before CBP for the same picture.
 pub fn choose(r1: Option<&VideoFormats>, r2: Option<&VideoFormats>, ours: &Ours) -> Option<Choice> {
-    let at_our_rate = choose_at(r1, r2, ours, |fps| fps == ours.fps);
-    let pixels = |c: &Choice| c.mode.width as u64 * c.mode.height as u64;
+    choose_among(r1, r2, ours, |_| true)
+}
+
+fn choose_among(
+    r1: Option<&VideoFormats>,
+    r2: Option<&VideoFormats>,
+    ours: &Ours,
+    ok: impl Fn(&Mode) -> bool,
+) -> Option<Choice> {
+    let at_our_rate = choose_at(r1, r2, ours, false, |m| m.fps == ours.fps && ok(m));
     match at_our_rate {
-        Some(c) if pixels(&c) >= SMALL_AT_OUR_RATE => Some(c),
-        small => choose_at(r1, r2, ours, |fps| (MIN_FPS..=ours.fps).contains(&fps)).or(small),
+        Some(c) if c.pixels() >= SMALL_AT_OUR_RATE => Some(c),
+        small => choose_at(r1, r2, ours, false, |m| {
+            (MIN_FPS..=ours.fps).contains(&m.fps) && ok(m)
+        })
+        .or(small),
     }
 }
 
-/// `choose` among the modes whose rate `rate_ok` takes: the most pixels, then the higher rate, then the codec and
-/// profile.
+/// What M4 offers the sink, the best first: the next one goes out when it refuses one.
+///
+/// A sink may list a mode its own level does not carry (a Huawei MateView: 1080p60 with level 4.1, which ends at
+/// 1080p30). Android's source goes by the list and names the sink's level, so with `ours.above_level` such a mode
+/// goes first, at our rate and up to Full HD, then the same picture at a lower rate. A level under 4.0 is
+/// believed: small adapters list everything beside it. Then `choose`'s own, and the CEA sizes under it.
+/// `failed`: the mode above the level was tried on this TV and did not take, so the next one starts.
+pub fn ladder(
+    r1: Option<&VideoFormats>,
+    r2: Option<&VideoFormats>,
+    ours: &Ours,
+    failed: bool,
+) -> Vec<Choice> {
+    let mut all: Vec<Choice> = Vec::new();
+    let best = choose(r1, r2, ours);
+    if ours.above_level.is_some() {
+        let least = best.as_ref().map_or(0, Choice::pixels);
+        let above = choose_at(r1, r2, ours, true, |m| {
+            m.fps == ours.fps && m.width <= 1920 && m.height <= 1080
+        })
+        .filter(|c| c.pixels() > least);
+        if let Some(c) = above {
+            let same = choose_at(r1, r2, ours, false, |m| {
+                (m.width, m.height) == (c.mode.width, c.mode.height)
+                    && (MIN_FPS..=ours.fps).contains(&m.fps)
+            });
+            if !failed {
+                all.push(c);
+            }
+            all.extend(same);
+        }
+    }
+    let mut next = best;
+    while let Some(c) = next {
+        let under = c.pixels();
+        all.push(c);
+        next = choose_among(r1, r2, ours, |m| {
+            m.table == Cea && (m.width as u64 * m.height as u64) < under
+        });
+    }
+    all
+}
+
+/// The best among the modes `ok` takes: the most pixels, then the higher rate, then the codec and profile.
+/// `above`: only H.264 modes the sink lists beyond its own level (4.0 or more), named with that level.
 fn choose_at(
     r1: Option<&VideoFormats>,
     r2: Option<&VideoFormats>,
     ours: &Ours,
-    rate_ok: impl Fn(u32) -> bool,
+    above: bool,
+    ok: impl Fn(&Mode) -> bool,
 ) -> Option<Choice> {
     let mut best: Option<(u64, u32, u8, Choice)> = None;
     for vf in [r1, r2].into_iter().flatten() {
@@ -671,16 +759,19 @@ fn choose_at(
             };
             for mode in f.modes() {
                 if mode.interlaced
-                    || !rate_ok(mode.fps)
+                    || !ok(&mode)
                     || mode.width > ours.max.0
                     || mode.height > ours.max.1
                 {
                     continue;
                 }
-                let level = needed_level(f.codec, &mode);
-                if level > max_level {
+                let needed = needed_level(f.codec, &mode);
+                if above && (f.codec != Codec::H264 || max_level < 40)
+                    || (needed > max_level) != above
+                {
                     continue;
                 }
+                let level = needed.min(max_level);
                 let pixels = mode.width as u64 * mode.height as u64;
                 // Ties: H.264 first (every sink decodes it best), then the higher profile.
                 let pref = (f.codec == Codec::H264) as u8 * 2 + (profile == CHP) as u8;
@@ -734,7 +825,60 @@ pub const LPCM_48K: &str = "LPCM 00000002 00";
 /// What M4 names when we send no sound: Samsung ends the session after SETUP when M4 names no codec at all.
 pub const NO_SOUND: &str = "AAC 00000001 00";
 
-/// Whether the sink plays our sound: LPCM at 48 kHz (we make no AAC).
+/// AAC-LC 48 kHz stereo: mode bit 0 of Table 43.
+pub const AAC_48K: &str = "AAC 00000001 00";
+
+/// Whether the sink plays AAC-LC at 48 kHz stereo.
+pub fn plays_aac(list: &[Audio]) -> bool {
+    list.iter().any(|a| a.format == "AAC" && a.modes & 1 != 0)
+}
+
+/// The session's sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Lpcm,
+    Aac,
+    None,
+}
+
+impl Sound {
+    /// Its value in M4.
+    pub fn m4(self) -> &'static str {
+        match self {
+            Sound::Lpcm => LPCM_48K,
+            Sound::Aac => AAC_48K,
+            Sound::None => NO_SOUND,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sound::Lpcm => "lpcm",
+            Sound::Aac => "aac",
+            Sound::None => "none",
+        }
+    }
+}
+
+/// The sound for a sink that plays `list`: the person's choice when the sink plays it; else LPCM (no encoder, some
+/// 40 ms less delay), AAC first for a sink known to need it (`aac_first`) or one without LPCM. `encoder`: this
+/// luchd can make AAC.
+pub fn sound(list: &[Audio], choice: SoundChoice, aac_first: bool, encoder: bool) -> Sound {
+    let (lpcm, aac) = (plays_lpcm(list), encoder && plays_aac(list));
+    let want_aac = match choice {
+        SoundChoice::Auto => aac_first,
+        SoundChoice::Lpcm => false,
+        SoundChoice::Aac => true,
+    };
+    match (lpcm, aac) {
+        (_, true) if want_aac => Sound::Aac,
+        (true, _) => Sound::Lpcm,
+        (_, true) => Sound::Aac,
+        _ => Sound::None,
+    }
+}
+
+/// Whether the sink plays LPCM at 48 kHz.
 pub fn plays_lpcm(list: &[Audio]) -> bool {
     list.iter().any(|a| a.format == "LPCM" && a.modes & 2 != 0)
 }

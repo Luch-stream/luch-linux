@@ -182,7 +182,7 @@ pub async fn open(
     // The background search lets the radio go for the connection (its StopFind would break the negotiation) and
     // stays off it until the group is up; then this computer is busy and it searches no more.
     let scout = super::scout::get();
-    let _quiet = match &scout {
+    let quiet = match &scout {
         Some(s) => Some(s.quiet().await),
         None => None,
     };
@@ -224,7 +224,16 @@ pub async fn open(
             Err(e) => return Err(e),
         }
     };
-    wfd::open(Box::new(group), ours, &sink.name).await
+    match wfd::open(Box::new(group), ours, &sink.name).await {
+        // The picture above the TV's level did not take: noted, so the group made again asks for a lower one.
+        Err(e) if e.contains(wfd::rtsp::LOWER) => {
+            eprintln!("[luchd] miracast {}: {e}", sink.name);
+            drop(quiet);
+            say(Say::Retrying);
+            Box::pin(open(p2p, sink, want, ours, say)).await
+        }
+        r => r,
+    }
 }
 
 /// How many times a group is tried before the failure is told.

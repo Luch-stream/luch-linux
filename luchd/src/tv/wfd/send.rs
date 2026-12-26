@@ -1,4 +1,4 @@
-//! The stream to a Miracast sink: encoded pictures and PCM from the session's capture, muxed into MPEG-TS and sent as
+//! The stream to a Miracast sink: encoded pictures and PCM (as LPCM, or made AAC here) from the session's capture, muxed into MPEG-TS and sent as
 //! RTP over UDP the moment they come, on the thread that made them (no queue, as for a Luch receiver).
 //!
 //! One clock times everything: the PCR is this process' monotonic clock, and each frame's capture time is put on it
@@ -23,6 +23,7 @@ use std::{
 use serde_json::{json, Value};
 
 use super::ts::{Mux, Rtp, VideoInfo, LPCM_BYTES, LPCM_SAMPLES, TS};
+use crate::tv::cast_stream::aac;
 
 /// At most this long between two PCRs (H.222.0 allows 100 ms, WFD sinks lose their clock beyond 40).
 pub const PCR_EVERY_US: u64 = 30_000;
@@ -46,14 +47,26 @@ pub struct Counters {
     pub nulls: AtomicU64,
     pub audio_pes: AtomicU64,
     pub resyncs: AtomicU64,
+    /// The sound that came from the capture (stereo samples), how many of them were not silence, and the loudest
+    /// one: whether a silent TV was sent silence.
+    pub samples: AtomicU64,
+    pub loud: AtomicU64,
+    pub peak: AtomicU64,
+    /// The sound's times put anew on the capture's (`AUDIO_SLIP_US`).
+    pub audio_slips: AtomicU64,
+    /// Datagrams the socket refused.
+    pub unsent: AtomicU64,
 }
+
+/// A sample louder than this is sound (of 32768: about -66 dB; a capture's dither is under it).
+const SILENCE: u16 = 16;
 
 /// What the stream needs to know of the session.
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
     pub video: VideoInfo,
     pub audio: bool,
-    /// The sound goes as AAC through `aac` (a sink without LPCM), not as LPCM through `audio`.
+    /// The sound goes as AAC, not as LPCM.
     pub aac: bool,
     /// How far each PTS is ahead of the PCR (µs): the sink's buffer, for a sink that honours PTS.
     pub lead_us: u64,
@@ -75,6 +88,8 @@ struct State {
     /// The sound's start on our clock (µs) and the samples sent since.
     audio: Option<(u64, u64)>,
     out: Vec<u8>,
+    /// Makes the capture's PCM AAC (`Knobs::aac`).
+    aac: Option<aac::Encoder>,
 }
 
 /// The stream's clock (the PCR's).
@@ -115,6 +130,11 @@ impl Sender {
     /// A sender to the sink's RTP port; the socket is connected, so a sink that is gone shows as a send error.
     pub fn open(sock: UdpSocket, to: SocketAddr, knobs: Knobs) -> io::Result<Sender> {
         sock.connect(to)?;
+        let encoder = if knobs.aac {
+            Some(aac::Encoder::new().map_err(io::Error::other)?)
+        } else {
+            None
+        };
         Ok(Sender {
             sock,
             knobs,
@@ -136,6 +156,7 @@ impl Sender {
                 pcm: Vec::with_capacity(LPCM_BYTES * 2),
                 audio: None,
                 out: Vec::with_capacity(256 * 1024),
+                aac: encoder,
             }),
             counters: Counters::default(),
             paused: AtomicBool::new(false),
@@ -154,23 +175,29 @@ impl Sender {
         self.paused.store(false, Ordering::Relaxed);
     }
 
-    /// Where AAC-LC frames go, ADTS header included, stamped with their capture time: the hook for an AAC
-    /// encoder (none is built here yet; M4 then names AAC and the sink gets the picture only).
-    #[allow(dead_code)]
-    pub fn aac(&self, adts: &[u8], pts_us: u64) {
-        if !self.knobs.aac || self.paused() {
-            return;
+    /// The capture's PCM made AAC, one PES a frame, each stamped with its own first sample's time (a frame comes out
+    /// about 43 ms after it: within the lead).
+    fn encode(&self, st: &mut State, pcm_le: &[u8], pts_us: u64, now: u64) {
+        // The stream's clock is set by when the PCM came, not by the older frames the encoder gives back; after a
+        // jump the sound still in it belongs to the old clock.
+        let was = st.offset;
+        self.on_clock(st, pts_us, now);
+        if was.is_some() && was != st.offset {
+            st.aac = aac::Encoder::new().ok();
         }
-        let mut st = self.st.lock().unwrap();
-        // Read under the lock: another thread's later time is never written before this one's (timing subtracts).
-        let now = self.now();
-        let st = &mut *st;
-        let t = self.on_clock(st, pts_us, now);
-        self.timing(st, now, false);
-        st.mux
-            .aac(adts, (t + self.knobs.lead_us) * 9 / 100, &mut st.out);
-        self.counters.audio_pes.fetch_add(1, Ordering::Relaxed);
-        self.flush(st, now);
+        let Some(offset) = st.offset else { return };
+        let Some(enc) = &mut st.aac else { return };
+        let frames = enc.push(pcm_le, pts_us, Instant::now());
+        for (f, pts, _) in &frames {
+            // The first frame starts before the first sample (the encoder's priming): maybe before the clock too.
+            let t = (*pts as i64 + offset + self.knobs.lead_us as i64).max(0) as u64;
+            self.timing(st, now, false);
+            st.mux.aac(f, t * 9 / 100, &mut st.out);
+            self.counters.audio_pes.fetch_add(1, Ordering::Relaxed);
+        }
+        if !frames.is_empty() {
+            self.flush(st, now);
+        }
     }
 
     /// Between pictures that come seldom (a still whose IDR goes again now and then): a PCR now, PAT/PMT when due,
@@ -262,7 +289,9 @@ impl Sender {
             }
             // A lost datagram costs the sink a picture until the next IDR it asks for; the RTSP session notices a
             // sink that is gone.
-            let _ = self.sock.send(&p);
+            if self.sock.send(&p).is_err() {
+                self.counters.unsent.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.counters
             .bytes
@@ -275,7 +304,50 @@ impl Sender {
         let c = &self.counters;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         json!({"frames": n(&c.frames), "idr": n(&c.idr), "bytes": n(&c.bytes), "nulls": n(&c.nulls),
-               "audio_pes": n(&c.audio_pes), "resyncs": n(&c.resyncs)})
+               "audio_pes": n(&c.audio_pes), "resyncs": n(&c.resyncs), "unsent": n(&c.unsent),
+               "audio_ms": n(&c.samples) / 48, "loud_ms": n(&c.loud) / 48, "peak": n(&c.peak),
+               "audio_slips": n(&c.audio_slips)})
+    }
+
+    /// The sound so far in one line for the log (a report carries it): what came from the capture, whether it was
+    /// silence, and what went out.
+    pub fn sound_line(&self) -> String {
+        let c = &self.counters;
+        let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let samples = n(&c.samples);
+        if samples == 0 {
+            return "nothing came from the capture".into();
+        }
+        let peak = match n(&c.peak) {
+            0 => "silence".to_string(),
+            p => format!("peak {:.0} dB", 20.0 * (p as f64 / 32768.0).log10()),
+        };
+        format!(
+            "{:.1} s from the capture ({peak}, {}% not silent), {} packets of it sent, {} time slips, {} resyncs, {} datagrams refused",
+            samples as f64 / 48_000.0,
+            n(&c.loud) * 100 / samples,
+            n(&c.audio_pes),
+            n(&c.audio_slips),
+            n(&c.resyncs),
+            n(&c.unsent),
+        )
+    }
+
+    /// Counts what the capture gave: its length, what was not silence, the loudest sample.
+    fn heard(&self, pcm_le: &[u8]) {
+        let (mut n, mut loud, mut peak) = (0u64, 0u64, 0u16);
+        for f in pcm_le.as_chunks::<4>().0 {
+            let l = i16::from_le_bytes([f[0], f[1]]).unsigned_abs();
+            let r = i16::from_le_bytes([f[2], f[3]]).unsigned_abs();
+            let v = l.max(r);
+            n += 1;
+            loud += (v > SILENCE) as u64;
+            peak = peak.max(v);
+        }
+        let c = &self.counters;
+        c.samples.fetch_add(n, Ordering::Relaxed);
+        c.loud.fetch_add(loud, Ordering::Relaxed);
+        c.peak.fetch_max(peak as u64, Ordering::Relaxed);
     }
 }
 
@@ -316,13 +388,17 @@ impl crate::mirror::MediaSink for Sender {
     /// PCM as the capture gives it (48 kHz, stereo, 16-bit little-endian, any length): cut into 10 ms PES, each
     /// stamped from the samples sent so far, so the sound's PTS step exactly 900 ticks.
     fn audio(&self, pcm_le: &[u8], pts_us: u64) {
-        if !self.knobs.audio || self.paused() {
+        if !(self.knobs.audio || self.knobs.aac) || self.paused() {
             return;
         }
+        self.heard(pcm_le);
         let mut st = self.st.lock().unwrap();
         // Read under the lock: another thread's later time is never written before this one's (timing subtracts).
         let now = self.now();
         let st = &mut *st;
+        if self.knobs.aac {
+            return self.encode(st, pcm_le, pts_us, now);
+        }
         // The time of the first sample still waiting in `pcm`.
         let waiting = (st.pcm.len() / 4) as u64 * 1_000_000 / 48_000;
         let t = self.on_clock(st, pts_us, now).saturating_sub(waiting);
@@ -330,7 +406,7 @@ impl crate::mirror::MediaSink for Sender {
             Some((start, samples))
                 if (start + samples * 1_000 / 48).abs_diff(t) < AUDIO_SLIP_US => {}
             Some(_) => {
-                self.counters.resyncs.fetch_add(1, Ordering::Relaxed);
+                self.counters.audio_slips.fetch_add(1, Ordering::Relaxed);
                 st.audio = Some((t, 0));
             }
             None => st.audio = Some((t, 0)),
