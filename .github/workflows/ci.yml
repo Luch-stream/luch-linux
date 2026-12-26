@@ -532,12 +532,13 @@ jobs:
       - name: Package
         run: |
           # With a tag: fails unless both manifests have its version. A tag whose extension is the one an older tag
-          # already sent (the manifests keep that tag's version and browser-extension/ is as it was there) packages
+          # already sent (the manifests keep that tag's version and browser-extension/ is as it was there, but the
+          # stores' texts, which no package carries) packages
           # that version and sends nothing to the stores again.
           if [ -n "$TAG" ]; then
             ext="v$(node -p 'require("./browser-extension/manifest.json").version')"
             if [ "$ext" != "$TAG" ] && git fetch -q --depth=1 origin "refs/tags/$ext:refs/tags/$ext" &&
-              git diff --quiet "$ext" HEAD -- browser-extension; then
+              git diff --quiet "$ext" HEAD -- browser-extension ':!browser-extension/store'; then
               echo "::notice::the browser extension is unchanged since $ext: not sent to the stores again"
               echo "EXT_SAME=$ext" >> "$GITHUB_ENV"
               TAG=$ext
