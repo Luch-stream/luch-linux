@@ -15,6 +15,7 @@ macro_rules! eprintln {
 
 mod airplay;
 mod asks;
+mod attention;
 mod camera;
 mod car;
 mod cast;
@@ -367,6 +368,126 @@ async fn check_mdns(st: &Shared) -> bool {
     true
 }
 
+/// How often mDNS's receivers are asked whether they are still there, while a list is open.
+const CHECK_EVERY: Duration = Duration::from_secs(20);
+
+/// Looking for TVs once more without anyone asking: the network is another, or this device woke up.
+#[derive(Clone)]
+struct Again {
+    st: Shared,
+    conn: Connection,
+    tvs: Arc<tv::Tvs>,
+    discovery: discovery::Discovery,
+}
+
+impl Again {
+    async fn look(&self) {
+        self.discovery.refresh();
+        self.tvs.refresh.notify_one();
+        self.tvs.ask_mdns.notify_one();
+        if check_mdns(&self.st).await {
+            changed(&self.conn).await;
+        }
+    }
+}
+
+/// Looks again when this device's LAN addresses are others than before (the kernel says when any changed), and asks
+/// NetworkManager anew what the interfaces are.
+async fn follow_network(sys: Option<Connection>, again: Again) {
+    let sock = match find::lan::addresses() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[luchd] network changes are not followed: {e}");
+            return;
+        }
+    };
+    let mut buf = [0u8; 8192];
+    let mut here = find::lan::here();
+    loop {
+        // An error is messages lost (the queue was full): something changed all the same.
+        if sock.recv(&mut buf).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // They come several at once, and a new network needs a moment.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while sock.try_recv(&mut buf).is_ok() {}
+        if let Some(sys) = &sys {
+            let _ = timeout(Duration::from_secs(5), find::lan::learn(sys)).await;
+        }
+        let now = find::lan::here();
+        if now == here {
+            continue;
+        }
+        let some = !now.is_empty();
+        here = now;
+        if some {
+            again.look().await;
+        }
+    }
+}
+
+/// A phone wakes for a moment many times an hour: it looks for TVs again at most this often because of it.
+const WOKE_EVERY: Duration = Duration::from_secs(600);
+
+/// logind says when this device goes to sleep and when it is back (PrepareForSleep): before, nothing more is asked
+/// of the LAN and the connections nothing uses are closed; after, the TVs are looked for once. A show is left as it
+/// is, and the sleep is not held up.
+async fn follow_sleep(sys: Connection, again: Again) -> zbus::Result<()> {
+    const LOGIND: &str = "org.freedesktop.login1";
+    let logind = zbus::Proxy::new(
+        &sys,
+        LOGIND,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await?;
+    let mut signals = logind.receive_signal("PrepareForSleep").await?;
+    let mut looked: Option<std::time::SystemTime> = None;
+    while let Some(m) = signals.next().await {
+        let Ok(to_sleep) = m.body().deserialize::<bool>() else {
+            continue;
+        };
+        attention::get().asleep(to_sleep);
+        if to_sleep {
+            for c in unused(&*again.st.lock().await) {
+                let _ = c.try_send(Cmd::Bye);
+            }
+            continue;
+        }
+        // The wall clock: the monotonic one stands still in sleep.
+        let now = std::time::SystemTime::now();
+        let lately = looked.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d < WOKE_EVERY));
+        if !lately || attention::get().watched() {
+            looked = Some(now);
+            let again = again.clone();
+            tokio::spawn(async move {
+                // The Wi-Fi first comes back.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                again.look().await;
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The open connections nothing uses: no show, nothing playing or waiting there, and nobody listening to them.
+fn unused(s: &State) -> Vec<mpsc::Sender<Cmd>> {
+    s.conns
+        .iter()
+        .filter(|(id, c)| {
+            c.events.receiver_count() == 0
+                && !s.mirrors.contains_key(*id)
+                && !s.playing.contains_key(*id)
+                && !s.own.contains_key(*id)
+                && !s.stills.contains(*id)
+                && !s.docs.contains_key(*id)
+                && !s.waiting.contains_key(*id)
+                && !s.moving.contains(*id)
+        })
+        .map(|(_, c)| c.cmd.clone())
+        .collect()
+}
+
 async fn m_name(st: &Shared, id: &str) -> String {
     receiver_name(&*st.lock().await, id)
 }
@@ -621,7 +742,9 @@ impl Luch {
 
     /// Starts an immediate Avahi rescan, a search for other TVs and, at most every 30 s, the automatic ladder (a
     /// sweep of the LAN, then Bluetooth); results arrive via ReceiversChanged, what is tried via FindProgress.
+    /// The list it is for counts as open for two minutes (attention.rs): it is kept fresh meanwhile.
     async fn refresh(&self, #[zbus(connection)] conn: &Connection) {
+        attention::get().touch();
         if let Some(s) = p2p::scout::get() {
             s.touch();
         }
@@ -647,6 +770,7 @@ impl Luch {
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
+        attention::get().touch();
         self.tvs.ask_mdns.notify_one();
         let who = hdr.sender().map(|s| s.to_string());
         self.finder
@@ -656,10 +780,15 @@ impl Luch {
     }
 
     /// A picker (the GNOME menu, luch-gui's window) opened or closed: while one is open, Miracast screens are
-    /// searched for in short bursts (docs/wifi-direct.md, "Searching in the background"). Each caller counts once;
-    /// one that leaves the bus counts as closed.
+    /// searched for in short bursts (docs/wifi-direct.md, "Searching in the background"), and the TVs listed are
+    /// kept fresh (attention.rs). Each caller counts once; one that leaves the bus counts as closed.
     async fn picker(&self, open: bool, #[zbus(header)] hdr: zbus::message::Header<'_>) {
         let who = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
+        if open {
+            attention::get().open(&who);
+        } else {
+            attention::get().close(&who);
+        }
         if let Some(s) = p2p::scout::get() {
             if open {
                 s.open(&who);
@@ -4111,6 +4240,7 @@ fn start_scout(conn: &Connection, st: &Shared, tvs: &Arc<tv::Tvs>) {
         while let Some(s) = gone.next().await {
             if let Ok(a) = s.args() {
                 if a.new_owner().is_none() {
+                    attention::get().close(a.name());
                     scout.close(a.name());
                     scout.close(&format!("find {}", a.name()));
                 }
@@ -5171,6 +5301,19 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>, upd: Updates) {
                 }
                 tray::Asked::AllowFast => {
                     tokio::spawn(allow_fast(conn.clone(), upd.clone()));
+                    continue;
+                }
+                tray::Asked::Look => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Ok(luch) = conn
+                            .object_server()
+                            .interface::<_, Luch>(p::DBUS_PATH)
+                            .await
+                        {
+                            luch.get().await.refresh(&conn).await;
+                        }
+                    });
                     continue;
                 }
                 tray::Asked::Mirror(id) => {
@@ -11454,6 +11597,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }));
     // The name is never handed over (zbus would by default, both ways): a second luchd, even a `luchd --version`
     // of an older build, would take it from the running one, and systemd stops a Type=dbus service that loses it.
+    let again_discovery = discovery.clone();
     let conn = zbus::connection::Builder::session()?
         .name(p::DBUS_NAME)?
         .allow_name_replacements(false)
@@ -11564,14 +11708,34 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         });
     }
     {
-        // A TV switched off stays in Avahi's cache for over an hour: checked, it leaves the list and shows as off.
+        // A TV switched off stays in Avahi's cache for over an hour: checked while a list is open, it leaves the list
+        // and shows as off. Not otherwise: each check wakes a phone asleep.
         let (st, conn) = (st.clone(), conn.clone());
         tokio::spawn(async move {
             loop {
+                let checked = Instant::now();
                 if check_mdns(&st).await {
                     changed(&conn).await;
                 }
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                attention::get().turn(checked, CHECK_EVERY).await;
+            }
+        });
+    }
+    if let Some(sys) = &sys {
+        // Before the first search: which interfaces are no LAN.
+        let _ = timeout(Duration::from_secs(2), find::lan::learn(sys)).await;
+    }
+    let again = Again {
+        st: st.clone(),
+        conn: conn.clone(),
+        tvs: tvs.clone(),
+        discovery: again_discovery,
+    };
+    tokio::spawn(follow_network(sys.clone(), again.clone()));
+    if let Some(sys) = sys.clone() {
+        tokio::spawn(async move {
+            if let Err(e) = follow_sleep(sys, again).await {
+                eprintln!("[luchd] this device's sleep is not followed: {e}");
             }
         });
     }

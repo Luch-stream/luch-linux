@@ -50,7 +50,7 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
     })
 }
 
-/// How often a device kept after its announcement went is asked whether it still answers.
+/// How often a device kept after its announcement went is asked whether it still answers, while a list is open.
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Whether a device takes a TCP connection on its port within a moment.
@@ -147,12 +147,12 @@ pub async fn browse(
     let mut names: HashMap<String, String> = HashMap::new();
     // Devices Avahi said were gone that still answered on their port: kept, and asked again now and then (`held`).
     let mut held: HashMap<String, Device> = HashMap::new();
-    let mut recheck = tokio::time::interval(RECHECK);
-    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut rechecked = tokio::time::Instant::now();
     loop {
         let msg = tokio::select! {
             m = signals.next() => match m { Some(m) => m, None => break },
-            _ = recheck.tick(), if !held.is_empty() => {
+            _ = crate::attention::get().turn(rechecked, RECHECK), if !held.is_empty() => {
+                rechecked = tokio::time::Instant::now();
                 let mut gone = Vec::new();
                 for (id, d) in &held {
                     if !answers(d).await {

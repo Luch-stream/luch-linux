@@ -37,11 +37,14 @@ pub struct Iface {
 pub use luch_proto::addr::NOT_A_LAN;
 
 /// Section 2: never through a VPN. Point-to-point links (tun, wg, ppp) and loopback are left out by their flags,
-/// tunnels without that flag (a tap, a Tailscale interface) by name.
+/// tunnels without that flag (a tap, a Tailscale interface) by name; a modem by its type (lan.rs).
 pub fn scannable(i: &Iface) -> bool {
     let up = i.flags & libc::IFF_UP as u32 != 0 && i.flags & libc::IFF_RUNNING as u32 != 0;
     let odd = i.flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0;
-    up && !odd && i.prefix >= 8 && !NOT_A_LAN.iter().any(|p| i.name.starts_with(p))
+    up && !odd
+        && i.prefix >= 8
+        && !NOT_A_LAN.iter().any(|p| i.name.starts_with(p))
+        && !super::lan::never(&i.name)
 }
 
 /// The addresses of `i`'s subnet (cut to MAX_HOSTS around ours), nearest to ours first, without ours, the network
@@ -285,7 +288,7 @@ pub fn lan6(name: &str, flags: &std::collections::HashMap<String, u32>) -> bool 
     };
     let up = f & libc::IFF_UP as u32 != 0 && f & libc::IFF_RUNNING as u32 != 0;
     let odd = f & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0;
-    up && !odd && !luch_proto::addr::not_a_lan(name)
+    up && !odd && !luch_proto::addr::not_a_lan(name) && !super::lan::never(name)
 }
 
 /// The interface of the IPv6 default route in /proc/net/ipv6_route (an IPv6-only network has no IPv4 one), when it

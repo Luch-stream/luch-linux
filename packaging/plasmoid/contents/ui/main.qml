@@ -312,6 +312,8 @@ PlasmoidItem {
     // With luchd's signals the list follows ReceiversChanged, and is asked again only now and then; without them it is
     // asked often while the popup is open, seldom while it is closed.
     Timer { interval: root.signalsLive ? 15000 : 4000; repeat: true; running: root.expanded; triggeredOnStart: true; onTriggered: root.refresh() }
+    // The popup opened: luchd looks for TVs anew (it does so by itself only while a list is open).
+    onExpandedChanged: if (expanded && running) call("Refresh", [], "")
     Timer { interval: root.signalsLive ? 120000 : 30000; repeat: true; running: !root.expanded; triggeredOnStart: true; onTriggered: root.refresh() }
 
     compactRepresentation: MouseArea {

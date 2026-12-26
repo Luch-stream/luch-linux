@@ -49,6 +49,8 @@ pub enum Asked {
     Settings(Option<String>),
     /// Start Luch at login, or not.
     Autostart(bool),
+    /// The menu opened: look for TVs again.
+    Look,
     /// End all of Luch: the shows, the window, luchd.
     Quit,
     /// Give the fast mode its permission again after an update: polkit asks for the password.
@@ -379,6 +381,11 @@ impl ksni::Tray for Tray {
     /// A click on the icon opens the window, as other icons do; the menu is on the other button.
     fn activate(&mut self, _x: i32, _y: i32) {
         self.open();
+    }
+
+    /// The menu opens with its list of TVs: they are looked for anew.
+    fn menu_about_to_show(&mut self) {
+        let _ = self.asked.send(Asked::Look);
     }
 
     fn id(&self) -> String {

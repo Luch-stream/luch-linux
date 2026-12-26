@@ -16,6 +16,7 @@
 
 pub mod ble;
 pub mod card;
+pub mod lan;
 pub mod modem;
 pub mod qr;
 mod rs;

@@ -50,7 +50,7 @@ ladder's `direct` way (part of `all`) only says which TVs offer it.
 
 TVs that do not run Luch are in the same list and play what `Cast` gives them ([other-tvs.md](other-tvs.md)):
 Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id>`) and DLNA/UPnP renderers (SSDP
-M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
+M-SEARCH for `MediaRenderer:1` at start, on `Refresh` and every minute while a list of TVs is open, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
 Miracast sinks are rows too ([miracast.md](miracast.md)): they mirror, and take files as a stream made here (photos and
@@ -213,6 +213,13 @@ active streams. The GNOME menu calls it when opened; the TUI calls it on entry a
 The CLI also exposes `luchctl refresh`. It also starts the automatic discovery ladder (`Find("auto")`), at most
 once every 30 s; luchd climbs it once by itself a second after it starts.
 
+The list it is for counts as open for two minutes. While a list is open (this, or `Picker(true)`), and only then,
+luchd keeps what it found fresh: renderers are searched for every minute, mDNS's receivers are asked with a
+connection to their port every 20 s whether they are still on. Otherwise it listens to mDNS and asks nothing, so as
+not to wake phones asleep or keep a modem up; it looks once more when this device's network changes and when it wakes
+(at most every 10 minutes). With `Speakers` on, the receivers are asked every 5 minutes. Nothing is ever sent to a
+mobile network: NetworkManager says which interface is a modem, or else its type in `/sys/class/net`.
+
 ### `RefreshLevels()`
 
 Asks every TV listed for its volume, and its battery when it has one (PROTOCOL.md 4e), and returns at once: a Luch
@@ -241,7 +248,7 @@ the schedule's bursts (a full one), never a second search beside it.
 A front-end where a person chooses a screen (the GNOME menu, luch-gui's window, the browser's popup) says that it
 opened (`true`) or closed (`false`). While at least one is open, luchd searches for Miracast screens over Wi-Fi
 Direct by itself, in bursts, so that TVs with screen mirroring open show up without "Search harder"
-([wifi-direct.md](wifi-direct.md#searching-in-the-background)): 12 s when the first picker opens, then 8 s every
+([wifi-direct.md](wifi-direct.md#searching-in-the-background)), and keeps the listed TVs fresh (`Refresh`): 12 s when the first picker opens, then 8 s every
 42 s, every 75 s once it has been open 2 minutes, and none after 5 minutes without anything done in it (`Picker(true)`
 again, a `Find`, a `Mirror` or `Cast` from it). Never while this computer shows something (any way), holds a direct
 connection or a Miracast group, and never with `MiracastSearch` off. The last picker closing stops a burst at once.
