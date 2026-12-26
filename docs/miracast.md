@@ -123,6 +123,8 @@ anything else.
 Clock: the PCR is the computer's monotonic clock. A picture's PTS is its capture time on that clock plus a lead of
 100 ms. A capture that restarts (its running time back at zero) or jumps by more than 2 s is re-anchored, not passed
 on to the sink. Sound is re-anchored when it slips by more than 40 ms.
+The stream's clock is the picture's. A sound capture that stalled stays behind it for good; when none of the sound
+was on time for a whole second (or it jumped by 2 s), the sound alone is moved back in step (`sound_late` in `Stats`).
 
 ## Photos, presentations and files
 
@@ -172,7 +174,7 @@ The rules that applied are listed in `Stats`.
 | `samsung-sec` | `SEC-` in the User-Agent, "samsung" in the name, or any `wfd_sec_*` parameter | `wfd_sec_low_latency_mode: on`, only after the TV sent a `wfd_sec_*` parameter itself (an unknown name makes other sinks refuse the request); `wfd_sec_view_mode: full` when it says `multi` | sway-miracast's Samsung sink notes |
 | `samsung-cbp` | the same | H.264 Constrained Baseline only | sway-miracast |
 | `microsoft-latency` | `microsoft_latency_management_capability` in M3 | ask `low` in M4 (under 50 ms in the sink) | MS-WFDPE 2.4 |
-| `mateview-aac` | "MateView" in the name | AAC before LPCM | a user's report: LPCM only crackled; AAC not yet heard on one |
+| `mateview-aac` | "MateView" in the name | AAC before LPCM | users' reports: LPCM only crackled; AAC at 1080p60 is taken (LUCH-C061C123) |
 | `microsoft-adapter` | "microsoft" in the name or User-Agent | no M16: the adapter ends the session on one | fluxcast |
 
 Built into the session, for every sink:
@@ -204,7 +206,7 @@ Built into the session, for every sink:
  "codec": "H264 CBP level 4.2", "sound": "lpcm", "latency_mode": "wfd_sec_low_latency_mode on",
  "idr_requests": 1, "paused": false, "mbps": 6.4, "quirks": ["samsung-sec", "samsung-cbp"], "hdcp_offered": true,
  "uibc_offered": ["GENERIC", "HIDC"], "stream": {"frames": 3600, "idr": 2, "bytes": 48000000, "nulls": 21000, "audio_pes": 6000, "resyncs": 0,
- "audio_ms": 60000, "loud_ms": 42000, "peak": 21000, "audio_slips": 0, "unsent": 0}}
+ "audio_ms": 60000, "loud_ms": 42000, "peak": 21000, "audio_slips": 0, "sound_late": 0, "unsent": 0}}
 ```
 
 `audio_ms` is the sound the capture gave, `loud_ms` how much of it was not silence, `peak` its loudest sample (of

@@ -34,6 +34,10 @@ pub const PSI_EVERY_US: u64 = 80_000;
 const JUMP_US: u64 = 2_000_000;
 /// Sound whose time drifts this far from its sample count is put back on its capture time.
 const AUDIO_SLIP_US: u64 = 40_000;
+/// How long the sound must be late, without a moment in time, before it is put back in step with the stream.
+const SOUND_LATE_FOR_US: u64 = 1_000_000;
+/// The least lateness that counts as one, whatever the lead (µs): below it, it is the capture's own delay.
+const SOUND_LATE_US: u64 = 60_000;
 /// RTP packets sent back to back before a short pause, so that an IDR does not overflow the Wi-Fi queue.
 const BURST: usize = 16;
 const BURST_GAP: Duration = Duration::from_micros(250);
@@ -54,6 +58,8 @@ pub struct Counters {
     pub peak: AtomicU64,
     /// The sound's times put anew on the capture's (`AUDIO_SLIP_US`).
     pub audio_slips: AtomicU64,
+    /// The sound put back in step with the stream after its capture fell behind (`Sender::on_sound_clock`).
+    pub sound_late: AtomicU64,
     /// Datagrams the socket refused.
     pub unsent: AtomicU64,
 }
@@ -79,6 +85,10 @@ struct State {
     rtp: Rtp,
     /// Capture time + `offset` = our clock (µs since the sender opened, `Clock`).
     offset: Option<i64>,
+    /// Added to the sound's times on our clock: how far its capture fell behind the picture's (µs).
+    sound_shift: i64,
+    /// Since when the sound's lateness is watched, and the least of it since.
+    sound_lag: Option<(u64, i64)>,
     last_psi: Option<u64>,
     last_pcr: Option<u64>,
     /// The bytes sent since the last picture, and when that was: for the null padding.
@@ -150,6 +160,8 @@ impl Sender {
                     seq: uuid::Uuid::new_v4().as_u128() as u16,
                 },
                 offset: None,
+                sound_shift: 0,
+                sound_lag: None,
                 last_psi: None,
                 last_pcr: None,
                 since_video: (0, 0),
@@ -180,12 +192,14 @@ impl Sender {
     fn encode(&self, st: &mut State, pcm_le: &[u8], pts_us: u64, now: u64) {
         // The stream's clock is set by when the PCM came, not by the older frames the encoder gives back; after a
         // jump the sound still in it belongs to the old clock.
-        let was = st.offset;
-        self.on_clock(st, pts_us, now);
-        if was.is_some() && was != st.offset {
+        let was = st.offset.map(|o| o + st.sound_shift);
+        self.on_sound_clock(st, pts_us, now);
+        let Some(offset) = st.offset.map(|o| o + st.sound_shift) else {
+            return;
+        };
+        if was.is_some_and(|w| w != offset) {
             st.aac = aac::Encoder::new().ok();
         }
-        let Some(offset) = st.offset else { return };
         let Some(enc) = &mut st.aac else { return };
         let frames = enc.push(pcm_le, pts_us, Instant::now());
         for (f, pts, _) in &frames {
@@ -255,6 +269,8 @@ impl Sender {
             Some(_) => {
                 self.counters.resyncs.fetch_add(1, Ordering::Relaxed);
                 st.audio = None;
+                st.sound_shift = 0;
+                st.sound_lag = None;
                 st.offset = Some(now as i64 - pts as i64);
                 now
             }
@@ -263,6 +279,39 @@ impl Sender {
                 now
             }
         }
+    }
+
+    /// The sound's capture time `pts` on our clock. The sound never moves the stream's clock, which is the picture's:
+    /// its capture may stall (a busy computer) and its times then stay behind for good, as pulsesrc's clock counts
+    /// the samples it got. With one clock for both, a sound 2 s behind and the picture pulled it to and fro at every
+    /// frame (LUCH-C061C123: 32480 times in 17 minutes). Instead the sound alone is moved: at once after a jump, and
+    /// when for a whole second none of it was on time for the sink (later than the lead), by the least it was late.
+    fn on_sound_clock(&self, st: &mut State, pts: u64, now: u64) -> u64 {
+        let offset = *st.offset.get_or_insert(now as i64 - pts as i64);
+        let lag = now as i64 - (pts as i64 + offset + st.sound_shift);
+        let (since, least) = st.sound_lag.unwrap_or((now, lag));
+        let least = least.min(lag);
+        st.sound_lag = Some((since, least));
+        let late = self.knobs.lead_us.max(SOUND_LATE_US) as i64;
+        let by = if lag.unsigned_abs() >= JUMP_US {
+            lag
+        } else if now.saturating_sub(since) < SOUND_LATE_FOR_US {
+            0
+        } else {
+            st.sound_lag = None;
+            if least > late {
+                least
+            } else {
+                0
+            }
+        };
+        if by != 0 {
+            st.sound_shift += by;
+            st.sound_lag = None;
+            st.audio = None;
+            self.counters.sound_late.fetch_add(1, Ordering::Relaxed);
+        }
+        (pts as i64 + offset + st.sound_shift).max(0) as u64
     }
 
     /// A PCR and PAT/PMT when they are due (`pcr`: a PCR now in any case). PAT/PMT always come with a PCR, so a
@@ -306,7 +355,7 @@ impl Sender {
         json!({"frames": n(&c.frames), "idr": n(&c.idr), "bytes": n(&c.bytes), "nulls": n(&c.nulls),
                "audio_pes": n(&c.audio_pes), "resyncs": n(&c.resyncs), "unsent": n(&c.unsent),
                "audio_ms": n(&c.samples) / 48, "loud_ms": n(&c.loud) / 48, "peak": n(&c.peak),
-               "audio_slips": n(&c.audio_slips)})
+               "audio_slips": n(&c.audio_slips), "sound_late": n(&c.sound_late)})
     }
 
     /// The sound so far in one line for the log (a report carries it): what came from the capture, whether it was
@@ -323,11 +372,12 @@ impl Sender {
             p => format!("peak {:.0} dB", 20.0 * (p as f64 / 32768.0).log10()),
         };
         format!(
-            "{:.1} s from the capture ({peak}, {}% not silent), {} packets of it sent, {} time slips, {} resyncs, {} datagrams refused",
+            "{:.1} s from the capture ({peak}, {}% not silent), {} packets of it sent, {} time slips, {} times put back in step, {} resyncs, {} datagrams refused",
             samples as f64 / 48_000.0,
             n(&c.loud) * 100 / samples,
             n(&c.audio_pes),
             n(&c.audio_slips),
+            n(&c.sound_late),
             n(&c.resyncs),
             n(&c.unsent),
         )
@@ -401,7 +451,7 @@ impl crate::mirror::MediaSink for Sender {
         }
         // The time of the first sample still waiting in `pcm`.
         let waiting = (st.pcm.len() / 4) as u64 * 1_000_000 / 48_000;
-        let t = self.on_clock(st, pts_us, now).saturating_sub(waiting);
+        let t = self.on_sound_clock(st, pts_us, now).saturating_sub(waiting);
         match st.audio {
             Some((start, samples))
                 if (start + samples * 1_000 / 48).abs_diff(t) < AUDIO_SLIP_US => {}

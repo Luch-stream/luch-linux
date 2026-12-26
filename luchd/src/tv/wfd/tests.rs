@@ -684,6 +684,110 @@ fn aac_survives_a_capture_started_again() {
     assert!(t.errors.is_empty(), "{:?}", t.errors);
 }
 
+/// Plays the picture on time and the sound with its times `behind` µs late, a millisecond at a time.
+fn play_late(s: &Sender, clock: &AtomicU64, paced: &Paced, secs: u64, behind: impl Fn(u64) -> u64) {
+    let from = clock.load(Ordering::SeqCst);
+    for ms in 0..secs * 1000 {
+        let now = from + ms * 1000;
+        clock.store(now, Ordering::SeqCst);
+        // Both captures' clocks read 100 s at our zero.
+        let at = 100_000_000 + now;
+        if ms % 5 == 0 {
+            s.audio(&[0x34u8; 960], at - behind(ms));
+        }
+        if now % 17_000 == 0 {
+            s.video(&au(now == 0, 400), now == 0, at);
+        }
+        paced.wait(s);
+    }
+    clock.store(from + secs * 1_000_000, Ordering::SeqCst);
+}
+
+/// A sound capture that stalled and stays behind (LUCH-C061C123): the picture's clock never moves, and the sound is
+/// back in step after a second at most, in LPCM and in AAC.
+#[test]
+fn sound_that_fell_behind_is_put_back_and_leaves_the_picture_alone() {
+    for aac in [false, true] {
+        for behind in [300_000u64, 1_900_000, 2_850_000] {
+            let (s, clock, rx, paced) = timed_sender_of(Knobs {
+                audio: !aac,
+                aac,
+                ..knobs()
+            });
+            let t = std::thread::scope(|sc| {
+                let cap = sc.spawn(|| paced.capture(&rx));
+                play_late(&s, &clock, &paced, 1, |_| 5_000);
+                play_late(&s, &clock, &paced, 3, |_| behind);
+                paced.done.store(true, Ordering::SeqCst);
+                cap.join().unwrap()
+            });
+            let what = format!("aac {aac}, {behind} µs behind");
+            assert!(t.errors.is_empty(), "{what}: {:?}", t.errors);
+            let st = s.stats();
+            assert_eq!(st["resyncs"], 0, "{what}");
+            assert_eq!(st["sound_late"], 1, "{what}");
+            assert!(
+                t.video
+                    .windows(2)
+                    .all(|w| (w[1].pts - w[0].pts).abs_diff(1_530) <= 1),
+                "{what}: the picture's times moved"
+            );
+            // The last second: every sound at its picture, and none missing.
+            let end = t.video.last().unwrap().pts;
+            let last: Vec<u64> = t
+                .audio
+                .iter()
+                .map(|a| a.pts)
+                .filter(|p| *p + 90_000 > end)
+                .collect();
+            let step = if aac { 1_920 } else { 900 };
+            assert!(
+                last.windows(2).all(|w| (w[1] - w[0]).abs_diff(step) <= 1),
+                "{what}: gaps in the sound"
+            );
+            assert!(
+                last.len() as u64 >= 90_000 / step - 4,
+                "{what}: {}",
+                last.len()
+            );
+        }
+    }
+}
+
+/// Sound that is only late now and then, or by less than the sink waits for it, is left where it was captured.
+#[test]
+fn sound_that_is_a_little_late_or_only_at_times_is_not_moved() {
+    let (s, clock, rx, paced) = timed_sender();
+    let t = std::thread::scope(|sc| {
+        let cap = sc.spawn(|| paced.capture(&rx));
+        play_late(&s, &clock, &paced, 3, |_| 35_000);
+        paced.done.store(true, Ordering::SeqCst);
+        cap.join().unwrap()
+    });
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
+    assert!(t.audio.windows(2).all(|w| w[1].pts - w[0].pts == 900));
+    let (s2, clock, rx, paced) = timed_sender();
+    std::thread::scope(|sc| {
+        let cap = sc.spawn(|| paced.capture(&rx));
+        // 400 ms late for 900 ms of every second.
+        play_late(&s2, &clock, &paced, 4, |ms| {
+            if ms % 1000 < 900 {
+                400_000
+            } else {
+                5_000
+            }
+        });
+        paced.done.store(true, Ordering::SeqCst);
+        cap.join().unwrap()
+    });
+    for s in [s, s2] {
+        assert_eq!(
+            (&s.stats()["sound_late"], &s.stats()["resyncs"]),
+            (&serde_json::json!(0), &serde_json::json!(0))
+        );
+    }
+}
+
 #[test]
 fn a_paused_stream_sends_nothing_and_comes_back_from_a_keyframe() {
     let (s, rx) = sender(knobs());
@@ -749,11 +853,15 @@ fn knobs() -> Knobs {
 /// A sender on a clock of the test's own (`Sender::on_hand_clock`), the loopback "sink" it sends to, and how far
 /// that sink got (`Paced`).
 fn timed_sender() -> (Arc<Sender>, Arc<AtomicU64>, std::net::UdpSocket, Paced) {
+    timed_sender_of(knobs())
+}
+
+fn timed_sender_of(knobs: Knobs) -> (Arc<Sender>, Arc<AtomicU64>, std::net::UdpSocket, Paced) {
     let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     rx.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
     let sock = Sender::socket("127.0.0.1".parse().unwrap()).unwrap();
-    let (s, clock) = Sender::open(sock, rx.local_addr().unwrap(), knobs())
+    let (s, clock) = Sender::open(sock, rx.local_addr().unwrap(), knobs)
         .unwrap()
         .on_hand_clock();
     (Arc::new(s), clock, rx, Paced::default())
