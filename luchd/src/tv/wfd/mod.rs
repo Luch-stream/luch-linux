@@ -448,6 +448,12 @@ pub async fn serve(
             o.sender.sound_line()
         );
     }
+    // For a report of traces left on the picture: whether the sink ever asked for a keyframe.
+    eprintln!(
+        "[luchd] miracast {}: the sink asked for {idr_requests} keyframes, {} sent",
+        o.name,
+        o.sender.stats()["idr"]
+    );
     // Our end: the TEARDOWN trigger, then the sink's TEARDOWN (a moment at most), then the link.
     if !by_sink {
         let m = Message::request("SET_PARAMETER", uri).body("wfd_trigger_method: TEARDOWN\r\n");
