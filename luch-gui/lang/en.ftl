@@ -194,6 +194,7 @@ report-send = Send
 report-sending = Sending…
 report-thanks = Thanks for the feedback!
 report-thanks-number = Report number: { $number }
+report-copy-number = Copy the Number
 report-thanks-later = It will be sent by itself as soon as the server can be reached.
 report-cannot-send = This build can't send reports. Save the file and send it to us yourself.
 report-join = The TV { $tv } is reporting a problem: describe it here

@@ -14,7 +14,7 @@ export default class Reporter {
      *               files, the form is closed meanwhile), pick(): Promise<[path] | null> (null: the extension went), busy(on), done(text, [[label,
      *               callback], ...]) → view {say(text, [[label, callback], ...])} (a dialog with Close), failed(error)}
      * @param desk   {showFile(path), copy(text), open(url)}
-     * @param text   {reportShow, reportCopy, reportIssue, reportSend, reportSending, reportThanks,
+     * @param text   {reportShow, reportCopy, reportCopyNumber, reportIssue, reportSend, reportSending, reportThanks,
      *               reportThanksNumber(number), reportThanksLater, reportFilesNotSent(names), reportCannotSend,
      *               reportBody(file), reportNotSent(error)}
      */
@@ -88,14 +88,16 @@ export default class Reporter {
             const [json] = await this.proxy.SendReportAsync(r.path);
             const s = JSON.parse(json);
             const lines = [this.text.reportThanks];
+            const ways = [];
             if (s.queued) {
                 lines.push(this.text.reportThanksLater);
             } else {
                 lines.push(this.text.reportThanksNumber(s.number));
+                ways.push([this.text.reportCopyNumber, () => this.desk.copy(s.number)]);
                 if (s.not_sent?.length)
                     lines.push(this.text.reportFilesNotSent(s.not_sent));
             }
-            view.say(lines.join('\n'), []);
+            view.say(lines.join('\n'), ways);
         } catch (e) {
             view.say(this.text.reportNotSent(e), [[this.text.reportSend, () => this.send(r, view)]]);
         } finally {

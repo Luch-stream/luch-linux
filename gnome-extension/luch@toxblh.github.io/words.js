@@ -118,6 +118,7 @@ export function words({gettext: _, ngettext, pgettext}, reason = e => String(e))
         reportBody: file => fill(_('%s is in Downloads. Nothing was sent: drag it into a chat or attach it to an issue.'), file),
         reportShow: _('Show the file'),
         reportCopy: _('Copy description'),
+        reportCopyNumber: _('Copy the number'),
         reportIssue: _('Open an issue'),
         reportSend: _('Send'),
         reportSending: _('Sending the report to the developers…'),

@@ -60,6 +60,9 @@ impl Draw<'_> {
                 Some(Report::Sent(number, not_sent)) => {
                     d.thanks(ui);
                     ui.label(d.texts.tf("report-thanks-number", &[("number", &number)]));
+                    if widgets::wide(ui, &d.texts.t("report-copy-number")).clicked() {
+                        ui.ctx().copy_text(number.clone());
+                    }
                     if !not_sent.is_empty() {
                         let files = not_sent.join(", ");
                         ui.label(d.texts.tf("report-not-sent", &[("files", &files)]));

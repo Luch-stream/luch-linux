@@ -194,6 +194,7 @@ report-send = Отправить
 report-sending = Отправляю…
 report-thanks = Спасибо за отзыв!
 report-thanks-number = Номер отчёта: { $number }
+report-copy-number = Скопировать номер
 report-thanks-later = Он отправится сам, как только сервер станет доступен.
 report-cannot-send = Эта сборка не умеет отправлять отчёты. Сохраните файл и пришлите его нам сами.
 report-join = ТВ «{ $tv }» сообщает о проблеме: опишите её здесь
