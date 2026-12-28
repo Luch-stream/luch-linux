@@ -193,6 +193,15 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Mon Dec 28 2026 Anton Palgunov <toxblh@gmail.com> 0.8.3-alt0.1
+- New version 0.8.3: the fast mode starts again on slow GPUs (PinePhone
+  Pro); TVs are looked for only while a list is open, never over a modem;
+  Miracast sound that fell behind comes back in step; a black picture on
+  Plasma is noticed and captured another way; a Cast TV that stops taking
+  the stream ends the show in words; AirPlay's UDP is on fixed ports,
+  47820-47839; the KDE widget says failures and keeps a way per TV; slow
+  DLNA TVs get more time; the report's number can be copied.
+
 * Sat Dec 26 2026 Anton Palgunov <toxblh@gmail.com> 0.8.2-alt0.1
 - New version 0.8.2: a faster fast mode with games (a high-priority GPU
   context, the encoder's speed preset), HDR10 for receivers that take it,
