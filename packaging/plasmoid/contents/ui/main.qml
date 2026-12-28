@@ -115,7 +115,44 @@ PlasmoidItem {
             error = ""
             receivers = (reply.value || []).map(r => ({ id: String(r[0]), name: String(r[1]), mirroring: r[7] === true }))
         })
+        // What this computer can show (best first): "fast" only where luch-kms is there with its permission.
+        call("Sources", [], "", reply => {
+            if (!reply.isError) screenMode = (reply.value || []).map(String).indexOf("fast") >= 0 ? "fast" : "monitor"
+        })
+        // The ways to each TV, for "Connect with".
+        call("Devices", [], "", reply => {
+            if (reply.isError) return
+            try { devices = JSON.parse(String(reply.value)) } catch (e) { devices = [] }
+        })
         readUpdate()
+    }
+    property string screenMode: "fast"
+    property var devices: []
+
+    // The way a TV's screen goes by: Automatic (luchd's choice), or one picked by hand and kept for that TV.
+    readonly property var wayNames: ({ luch: "Luch", cast: "Google Cast", airplay: "AirPlay", miracast: "Miracast", dlna: "DLNA" })
+    readonly property var pickedWays: {
+        try { return JSON.parse(Plasmoid.configuration.ways || "{}") } catch (e) { return ({}) }
+    }
+    function mirrorWays(id) {
+        const d = devices.find(x => x.id === id || (x.transports || []).some(t => t.id === id))
+        const kinds = []
+        return (d ? d.transports || [] : []).filter(t => {
+            const ok = (t.can || []).indexOf("mirror") >= 0 && wayNames[t.kind] !== undefined && kinds.indexOf(t.kind) < 0
+            if (ok) kinds.push(t.kind)
+            return ok
+        })
+    }
+    function pickWay(id, kind) {
+        const all = Object.assign({}, pickedWays)
+        if (kind) all[id] = kind
+        else delete all[id]
+        Plasmoid.configuration.ways = JSON.stringify(all)
+    }
+    // The id Mirror takes for receiver `id`: the picked way's own, when the TV still has it.
+    function wayId(id) {
+        const way = mirrorWays(id).find(t => t.kind === pickedWays[id])
+        return way ? "way:" + way.id : id
     }
 
     // luchd's Update property (JSON): `available`, `latest`, `can_install`, `state`, `percent`...
@@ -171,12 +208,16 @@ PlasmoidItem {
             return
         }
         // Mirror returns once the session is set up; a failure after that comes as MirrorFailed.
-        call("Mirror", [id, what], "ss", reply => {
+        lastAsked[id] = what
+        call("Mirror", [wayId(id), what], "ss", reply => {
             if (!reply.isError) { refresh(); return }
             tell(id, what, why(reply), tries)
             refresh()
         })
     }
+    // What each receiver was last asked to show: a failure that comes later (MirrorFailed), and the show after a code,
+    // go on with that.
+    property var lastAsked: ({})
     // Why a show did not start, from Mirror's refusal or MirrorFailed.
     function tell(id, what, why, tries) {
         if (why.indexOf("already mirroring") >= 0 && tries < 6) {
@@ -198,7 +239,9 @@ PlasmoidItem {
         noticeTimer.restart()
     }
     function mirrorFailed(id, reason) {
-        tell(id, "fast", reason, 6)
+        const row = receivers.find(r => r.id === id || mirrorWays(r.id).some(t => t.id === id))
+        const to = row ? row.id : id
+        tell(to, lastAsked[to] || screenMode, reason, 6)
         refresh()
     }
 
@@ -206,6 +249,8 @@ PlasmoidItem {
     // (luchd's Pairing JSON)}. A wrong code ends that pairing; showing again brings a new code.
     property var pairing: null
     function askPairing(id, show, what) {
+        // Asked while the popup is closed (the TV shows its code some seconds after the click): it opens by itself.
+        expanded = true
         call("Pairing", [id], "s", reply => {
             const state = parseState(reply)
             const r = receivers.find(x => x.id === show)
@@ -254,7 +299,22 @@ PlasmoidItem {
     function cancelPairing() {
         const p = pairing
         pairing = null
-        if (p && p.id.indexOf("airplay:") === 0 && Code.askedFor(p.state) === "code") call("CancelPair", [p.id], "s")
+        if (!p) return
+        if (p.id.indexOf("airplay:") === 0 && Code.askedFor(p.state) === "code") call("CancelPair", [p.id], "s")
+        // The TV still shows its code for a while: "Enter code" asks again.
+        else { waitingCode = p; waitingTimer.restart() }
+    }
+    property var waitingCode: null
+    Timer { id: waitingTimer; interval: 120000; onTriggered: root.waitingCode = null }
+    function enterCode() {
+        const p = waitingCode
+        waitingCode = null
+        if (!p) return
+        call("Pairing", [p.id], "s", reply => {
+            // luchd let it go meanwhile: the show again, for a new code.
+            if (parseState(reply).step === "none") act(p.show, p.what)
+            else askPairing(p.id, p.show, p.what)
+        })
     }
     // The step of HomeKit's pair-setup or pair-verify an AirPlay TV's pairing failed at, as luchd's words name it
     // ("(M6)", "(pin-start)"), or "".
@@ -518,7 +578,7 @@ PlasmoidItem {
                             highlighted: true
                             text: i18n("Show screen")
                             icon.name: "media-playback-start"
-                            onClicked: root.begin(modelData.id, "fast")
+                            onClicked: root.begin(modelData.id, root.screenMode)
                         }
                         PC3.Button {
                             visible: modelData.mirroring
@@ -531,9 +591,30 @@ PlasmoidItem {
                     Flow {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
+                        PC3.Button {
+                            visible: root.waitingCode !== null && root.waitingCode.show === modelData.id && !modelData.mirroring
+                            text: i18n("Enter code"); icon.name: "dialog-password"
+                            onClicked: root.enterCode()
+                        }
                         PC3.Button { flat: true; text: i18n("Pick a screen"); icon.name: "monitor"; onClicked: root.begin(modelData.id, "monitor") }
                         PC3.Button { flat: true; text: i18n("One window"); icon.name: "window"; onClicked: root.begin(modelData.id, "window") }
                         PC3.Button { flat: true; text: i18n("Second screen"); icon.name: "video-display-add"; onClicked: root.begin(modelData.id, "virtual") }
+                    }
+
+                    // The TV's ways, when it has more than one that shows the screen: a way that works badly on this
+                    // TV is passed over by hand.
+                    RowLayout {
+                        id: wayRow
+                        readonly property var ways: root.mirrorWays(modelData.id)
+                        visible: ways.length > 1 && !modelData.mirroring
+                        spacing: Kirigami.Units.smallSpacing
+                        PC3.Label { text: i18n("Connect with") }
+                        PC3.ComboBox {
+                            implicitWidth: Kirigami.Units.gridUnit * 10
+                            model: [i18n("Automatic")].concat(wayRow.ways.map(t => root.wayNames[t.kind]))
+                            currentIndex: wayRow.ways.findIndex(t => t.kind === root.pickedWays[modelData.id]) + 1
+                            onActivated: index => root.pickWay(modelData.id, index > 0 ? wayRow.ways[index - 1].kind : "")
+                        }
                     }
                 }
             }

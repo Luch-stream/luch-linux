@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: plasma_applet_toxblh.luch.panel\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-21 22:47+0000\n"
+"POT-Creation-Date: 2026-12-28 06:07+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -179,6 +179,10 @@ msgid "Stop"
 msgstr ""
 
 #: packaging/plasmoid/contents/ui/main.qml
+msgid "Enter code"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
 msgid "Pick a screen"
 msgstr ""
 
@@ -188,6 +192,14 @@ msgstr ""
 
 #: packaging/plasmoid/contents/ui/main.qml
 msgid "Second screen"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Connect with"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Automatic"
 msgstr ""
 
 #: packaging/plasmoid/contents/ui/main.qml
@@ -234,6 +246,18 @@ msgstr ""
 msgid ""
 "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try "
 "again in a moment."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"A firewall on this computer seems to block the TV. Allow UDP ports 47820–"
+"47839 from the local network, for example: sudo ufw allow 47820:47839/udp"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV stopped playing over Google Cast. Show again another way (AirPlay or "
+"Miracast), or turn the sound off for this TV."
 msgstr ""
 
 #: packaging/plasmoid/contents/ui/plain.mjs

@@ -1,6 +1,8 @@
 [
     ["portal: Portal request didn't succeed: Cancelled", "cancelled"],
     ["org.freedesktop.DBus.Error.ServiceUnknown: The name dev.luch.Luch1 was not provided by any .service files (is luchd running?)", "noService"],
+    ["Living room TV: the device did not answer SETUP: nothing it sends reaches this computer, a firewall here may block it: allow UDP ports 47820-47839 from the local network (ufw allow 47820:47839/udp)", "firewall"],
+    ["Living room TV stopped taking the sound over Google Cast: show again (over AirPlay or Miracast if the TV has them), or turn the sound off for this TV", "castStall"],
     ["sleep is off on the receiver: turn on \"Luch\" in its accessibility settings", "sleepOff"],
     ["the receiver's Android is too old to be put to sleep (9 or newer)", "sleepOld"],
     ["this receiver version cannot sleep yet: update it", "update"],

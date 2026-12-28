@@ -435,7 +435,7 @@ async fn show(
     source: &str,
     e: impl Fn(zbus::Error) -> String,
 ) -> Result<(), String> {
-    show_on(p, id, id, source, e).await
+    show_on(p, id, id, false, source, e).await
 }
 
 /// `show`, for a way of a receiver (`mirror --way`): the way's id is shown to, `row` is the receiver's line in the
@@ -444,6 +444,7 @@ async fn show_on(
     p: &Luch1Proxy<'_>,
     id: &str,
     row: &str,
+    named_way: bool,
     source: &str,
     e: impl Fn(zbus::Error) -> String,
 ) -> Result<(), String> {
@@ -467,7 +468,13 @@ async fn show_on(
         },
         _ => source,
     };
-    p.mirror(id, source).await.map_err(&e)?;
+    // A way of the TV named by hand is that way and no other, the row's own too.
+    let asked = if named_way {
+        format!("way:{id}")
+    } else {
+        id.to_string()
+    };
+    p.mirror(&asked, source).await.map_err(&e)?;
     let mut waiting = Waiting::new(std::time::Instant::now());
     // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
     let mut step = String::new();
@@ -866,7 +873,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             };
             let id = find_id(&p, key).await?;
             let way = ways::way_id(&id, ways::device(&devices(&p).await, &id), kind)?;
-            show_on(&p, &way, &id, source, &e).await?
+            show_on(&p, &way, &id, true, source, &e).await?
         }
         ["mirror"] => show(&p, &find_id(&p, None).await?, "fast", &e).await?,
         // `mirror fast` with a single receiver: a known source word that isn't a receiver name.

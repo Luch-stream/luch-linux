@@ -443,6 +443,17 @@ pub fn pick<'a>(
     }
 }
 
+/// The Cast ways (by id) whose TV stopped taking a stream mid-show in this run of luchd.
+static CAST_STALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// This TV's Cast stood still mid-show: it mirrors another way from now on, when it has one quick enough.
+pub fn cast_stalled(id: &str) {
+    let mut v = CAST_STALLS.lock().unwrap();
+    if !v.iter().any(|x| x == id) {
+        v.push(id.to_string());
+    }
+}
+
 /// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen);
 /// "audio" is done by every way that mirrors, and by AirPlay's sound. A way that plays media last (`media_last`)
 /// is taken for them only when no other way does.
@@ -459,7 +470,16 @@ pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
                 .find(|w| w.kind == *k && does(w, need) && last(w) == late)
         })
     };
-    by(false).or_else(|| by(true))
+    let best = by(false).or_else(|| by(true))?;
+    if need == "mirror" && best.kind == Kind::Cast && CAST_STALLS.lock().unwrap().contains(&best.id)
+    {
+        // DLNA is seconds late: no better than Cast without the sound.
+        return [Kind::Miracast, Kind::AirPlay]
+            .iter()
+            .find_map(|k| g.ways.iter().find(|w| w.kind == *k && does(w, need)))
+            .or(Some(best));
+    }
+    Some(best)
 }
 
 /// Whether a way does `need`: its kind is ranked for it and its `can` says so; for this computer's sound alone a way
@@ -469,6 +489,12 @@ fn does(w: &Entry, need: &str) -> bool {
         .iter()
         .any(|(n, kinds)| *n == need && kinds.contains(&w.kind));
     ranked && (w.can.contains(&need) || (need == "audio" && w.can.contains(&"mirror")))
+}
+
+/// The way `id` itself, when it does `need`: `Mirror("way:<id>")`. The row's own id alone means the best way, so a TV
+/// whose row is AirPlay's and which mirrors over Miracast could not be told to mirror over AirPlay.
+pub fn named_way<'a>(g: &'a Group, id: &str, need: &str) -> Option<&'a Entry> {
+    g.ways.iter().find(|w| w.id == id && does(w, need))
 }
 
 /// The way `Mirror(id)` takes for `need` ("mirror", or "audio" for this computer's sound alone): a way named by its

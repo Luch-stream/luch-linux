@@ -382,6 +382,9 @@ up. `source` selects how the screen is captured:
 | `fast169` | as `fast` | as `fast` | Niri only: the monitor is switched to a 16:9 mode (the closest one at least as wide as the stream) for the session and restored afterwards, also after a `luchd` crash or restart; no letterbox, no scaling |
 | `monitor:NAME`, `window:XID` | the X server (below) | as `monitor` | the monitor (`monitor:HDMI-1`) or window (`window:0x3a00007`, hex or decimal) to show, from `Screens` |
 
+An `id` of a TV's row takes the TV's best way; the id of another of its `transports` takes that way. `way:<id>` takes
+exactly that way, the row's own too ("Connect with" in the KDE widget, `luchctl mirror --way`).
+
 **X11 without the portal** (LUCH-44). An X11 session (Cinnamon, MATE, Xfce, i3, GNOME or KDE on Xorg) whose
 xdg-desktop-portal has no `org.freedesktop.portal.ScreenCast` is recorded from the X server itself: GStreamer's
 `ximagesrc` (without XDamage, the pointer drawn in), one monitor's area by XRandR or one window by its XID, which it
@@ -487,7 +490,7 @@ within a second. A route without a saved value starts from a preset: HDMI ARC
 
 ### `Sources() → as`
 
-Capture sources usable on this machine, best first: `fast` (only when `luch-kms` is installed),
+Capture sources usable on this machine, best first: `fast` (only when `luch-kms` is installed and has its permission),
 `fast169` (Niri), `virtual` (Niri with virtual outputs, otherwise the portal one; not on X11 without the portal),
 `monitor`, `window`. Front-ends should offer just these.
 
