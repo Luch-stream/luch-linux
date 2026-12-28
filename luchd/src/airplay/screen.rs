@@ -825,12 +825,12 @@ impl Screen {
         let lg = maker.eq_ignore_ascii_case("lg") || maker.to_ascii_lowercase().starts_with("lg ");
         let local = c.local.ip();
         let peer = c.peer;
-        let udp = || udp_near(local, t.ifname.as_deref()).map_err(other);
+        let udp = || session::udp_near(local, t.ifname.as_deref()).map_err(other);
         let timing = Arc::new(udp()?);
         let timing_port = timing.local_addr().map_err(other)?.port();
         let clock = rtp::Clock::new();
         // An LG TV asks our time during the setup and answers no SETUP until it has it.
-        let _answering = session::AnswerTiming::start(timing.clone(), clock);
+        let answering = session::AnswerTiming::start(timing.clone(), clock);
         let (audio_id, video_id) = (random_id(), random_id());
         let host = match peer.ip() {
             IpAddr::V6(a) => format!("[{a}]"),
@@ -872,7 +872,8 @@ impl Screen {
                 bplist,
                 &plist::encode(&Plist::Dict(session_keys(false))),
             )
-            .await?;
+            .await
+            .map_err(|e| answering.why(e.into()))?;
         let (media_first, mut first) = match r.code() {
             200 => (
                 false,
@@ -1712,31 +1713,6 @@ async fn data_connection(to: SocketAddr, t: &Target) -> Result<TcpStream, Fail> 
         .map_err(|e| Fail::Other(format!("the picture's connection: {e}")))?;
     let _ = s.set_nodelay(true);
     Ok(s)
-}
-
-fn udp_near(local: IpAddr, ifname: Option<&str>) -> std::io::Result<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(
-        if local.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        },
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
-    #[cfg(target_os = "linux")]
-    if let Some(i) = ifname {
-        s.bind_device(Some(i.as_bytes()))?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = ifname;
-    s.bind(&SocketAddr::new(local, 0).into())?;
-    s.set_nonblocking(true)?;
-    if local.is_ipv4() {
-        let _ = s.set_tos_v4(48 << 2);
-    }
-    UdpSocket::from_std(s.into())
 }
 
 /// A random UUID v4, lower case.

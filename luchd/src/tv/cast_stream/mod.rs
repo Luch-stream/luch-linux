@@ -108,6 +108,20 @@ impl Media {
         self.all().next().map(|s| s.delay_ms()).unwrap_or(0)
     }
 
+    /// "picture" or "sound" when the TV stopped taking that one while it goes on with the other (an LG webOS TV does,
+    /// seconds into a show with sound: luch-linux #48); nothing when both are quiet, which is the network's.
+    pub fn stalled(&self) -> Option<&'static str> {
+        let (v, a) = (self.video.as_ref()?, self.audio.as_ref()?);
+        let now = std::time::Instant::now();
+        if a.stuck(now) && v.lively(now) {
+            Some("sound")
+        } else if v.stuck(now) && a.lively(now) {
+            Some("picture")
+        } else {
+            None
+        }
+    }
+
     /// The receiver's side of `Stats` for this way.
     pub fn stats(&self) -> Value {
         let mut v = json!({"t": "stats", "way": "cast-stream", "delay_ms": self.delay_ms()});

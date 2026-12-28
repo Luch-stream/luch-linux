@@ -33,6 +33,10 @@ const KEY_IN_FLIGHT: Duration = Duration::from_millis(500);
 /// Packets per burst before a short pause, so a big key frame does not overflow the Wi-Fi queue (as mirror.rs).
 const BURST: usize = 16;
 const BURST_GAP: Duration = Duration::from_micros(250);
+/// A frame sent this long ago and still not ACKed: the receiver stopped taking this stream.
+const STUCK: Duration = Duration::from_secs(4);
+/// A stream whose last ACK is this recent is one the receiver goes on with.
+const LIVELY: Duration = Duration::from_secs(1);
 
 /// How one stream is set up, from the OFFER.
 pub struct Config {
@@ -113,6 +117,8 @@ struct State {
     /// Our recent Sender Reports: their ids (middle NTP bits) and when they went.
     reports: VecDeque<(u32, Instant)>,
     rtt: Option<Duration>,
+    /// When a frame was last ACKed.
+    acked: Option<Instant>,
     counts: Counts,
 }
 
@@ -166,6 +172,7 @@ impl Stream {
             receiver_delay_ms: 0,
             reports: VecDeque::new(),
             rtt: None,
+            acked: None,
             counts: Counts::default(),
         };
         Stream {
@@ -249,6 +256,23 @@ impl Stream {
         if out.ask_key {
             (self.keyframe)();
         }
+    }
+
+    /// Whether the receiver ACKed its first frames and then none for `STUCK`, though frames wait for it.
+    pub fn stuck(&self, now: Instant) -> bool {
+        let s = self.st.lock().unwrap();
+        s.acked
+            .is_some_and(|t| now.saturating_duration_since(t) >= STUCK)
+            && s.in_flight
+                .front()
+                .is_some_and(|f| now.saturating_duration_since(f.first_sent) >= STUCK)
+    }
+
+    /// Whether the receiver ACKed a frame just now.
+    pub fn lively(&self, now: Instant) -> bool {
+        let s = self.st.lock().unwrap();
+        s.acked
+            .is_some_and(|t| now.saturating_duration_since(t) <= LIVELY)
     }
 
     pub fn stats(&self) -> Value {
@@ -396,6 +420,7 @@ impl State {
     fn acked(&mut self, id: i64, now: Instant) {
         if let Some(i) = self.in_flight.iter().position(|s| s.id == id) {
             let s = self.in_flight.remove(i).unwrap();
+            self.acked = Some(now);
             let lag = now.saturating_duration_since(s.first_sent).as_secs_f64() * 1000.0;
             let c = &mut self.counts;
             c.ack_lag_ms = if c.ack_lag_ms == 0.0 {
@@ -572,5 +597,47 @@ mod sound_time_tests {
                 assert_eq!(w[1].wrapping_sub(w[0]), 1024, "from {start}");
             }
         }
+    }
+
+    /// luch-linux #48: an LG TV ACKs the sound's first frames and then no more, while the picture goes on. A still
+    /// screen, with everything ACKed, is no stall.
+    #[test]
+    fn a_stream_no_longer_acked_is_stuck_and_a_quiet_one_is_not() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let cfg = Config {
+            ssrc: 1,
+            payload_type: 127,
+            clock: 48_000,
+            video: false,
+            key: [0; 16],
+            mask: [0; 16],
+            delay_ms: 10_000,
+        };
+        let s = Stream::new(cfg, sock, 0, Box::new(|| {}));
+        let now = Instant::now();
+        let send = |pts| {
+            s.st.lock()
+                .unwrap()
+                .enqueue(&s.cfg, &[0; 8], true, pts, Instant::now());
+        };
+        let ack = |checkpoint| {
+            let item = rtcp::Item::Feedback {
+                sender: 1,
+                checkpoint,
+                delay_ms: 100,
+                nacks: vec![],
+                acks: vec![],
+            };
+            s.st.lock().unwrap().feedback(&s.cfg, &[item], now);
+        };
+        send(1_000_000);
+        let later = now + Duration::from_secs(10);
+        assert!(!s.stuck(later), "nothing ACKed yet: the show has not begun");
+        ack(0);
+        assert!(s.lively(now) && !s.lively(later));
+        assert!(!s.stuck(later), "nothing waits for an ACK");
+        send(1_005_000);
+        assert!(!s.stuck(now + Duration::from_secs(2)));
+        assert!(s.stuck(later));
     }
 }

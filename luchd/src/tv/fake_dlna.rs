@@ -96,6 +96,8 @@ pub struct Av {
     pub no_seek_stopped: bool,
     /// Seek answered OK while STOPPED and not done (a renderer with no pipeline yet that says yes anyway).
     pub ignores_seek_stopped: bool,
+    /// How long Play is answered after it plays (a TV that answers only once it has buffered: LUCH-DP).
+    pub slow_play: Duration,
     /// Where it played from each time it started playing (seconds), in order.
     pub played_from: Vec<f64>,
 }
@@ -154,6 +156,7 @@ impl FakeRenderer {
             sink: TV_SINK.into(),
             no_seek_stopped: false,
             ignores_seek_stopped: false,
+            slow_play: Duration::ZERO,
             played_from: Vec::new(),
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
@@ -350,6 +353,10 @@ async fn soap(
         return fault((718, "Invalid InstanceID"));
     }
     let result = act(&action, &args, av).await;
+    if action == "Play" {
+        let slow = av.lock().unwrap().slow_play;
+        tokio::time::sleep(slow).await;
+    }
     match result {
         Ok(out) => {
             let mut o = String::new();

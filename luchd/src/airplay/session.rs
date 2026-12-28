@@ -28,7 +28,10 @@
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -668,7 +671,7 @@ pub struct Session {
     pub how: &'static str,
 }
 
-fn udp_near(local: IpAddr, ifname: Option<&str>) -> std::io::Result<UdpSocket> {
+pub(super) fn udp_near(local: IpAddr, ifname: Option<&str>) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(
         if local.is_ipv4() {
@@ -685,7 +688,14 @@ fn udp_near(local: IpAddr, ifname: Option<&str>) -> std::io::Result<UdpSocket> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = ifname;
-    s.bind(&SocketAddr::new(local, 0).into())?;
+    // One of a few fixed ports, so that a firewall can be opened for what the device sends here (its timing requests);
+    // any other when all are taken.
+    if !PORTS
+        .clone()
+        .any(|p| s.bind(&SocketAddr::new(local, p).into()).is_ok())
+    {
+        s.bind(&SocketAddr::new(local, 0).into())?;
+    }
     s.set_nonblocking(true)?;
     // CS6, as luchd's own sound: the voice queue of Wi-Fi.
     let _ = if local.is_ipv4() {
@@ -965,22 +975,48 @@ async fn raw_pair(c: &mut rtsp::Client) -> Result<Option<Vec<u8>>, Fail> {
     Ok(Some(shared))
 }
 
+/// The UDP ports here that an AirPlay device sends to (its timing requests, what it wants sent again): 47820-47839,
+/// docs/airplay.md.
+pub(super) const PORTS: std::ops::RangeInclusive<u16> = 47820..=47839;
+
 /// Answers the device's timing requests while a session is set up (an LG TV answers no `SETUP` until its clock is
 /// answered); stops when dropped, before the session's own loop reads them.
-pub(super) struct AnswerTiming(tokio::task::JoinHandle<()>);
+pub(super) struct AnswerTiming(tokio::task::JoinHandle<()>, Arc<AtomicBool>);
 
 impl AnswerTiming {
     pub(super) fn start(timing: Arc<UdpSocket>, clock: rtp::Clock) -> AnswerTiming {
-        AnswerTiming(tokio::spawn(async move {
+        let heard = Arc::new(AtomicBool::new(false));
+        let h = heard.clone();
+        let task = tokio::spawn(async move {
             let mut buf = [0u8; 64];
             while let Ok((len, from)) = timing.recv_from(&mut buf).await {
+                h.store(true, Ordering::Relaxed);
                 if let Some(reply) = rtp::timing_reply(&buf[..len], clock.now(), clock.now()) {
                     let _ = timing.send_to(&reply, from).await;
                 }
             }
-        }))
+        });
+        AnswerTiming(task, heard)
+    }
+
+    /// `e`, with the likely cause when the device answered no SETUP and none of its timing requests arrived: a
+    /// firewall here drops them (luch-linux #48: ufw, an LG TV).
+    pub(super) fn why(&self, e: Fail) -> Fail {
+        match e {
+            Fail::Other(w)
+                if w.contains("did not answer SETUP") && !self.1.load(Ordering::Relaxed) =>
+            {
+                Fail::Other(format!("{w}: {FIREWALL}"))
+            }
+            e => e,
+        }
     }
 }
+
+/// What to open when an AirPlay device's timing requests do not arrive.
+const FIREWALL: &str =
+    "nothing it sends reaches this computer, a firewall here may block it: allow UDP ports \
+                        47820-47839 from the local network (ufw allow 47820:47839/udp)";
 
 impl Drop for AnswerTiming {
     fn drop(&mut self) {
@@ -1017,7 +1053,7 @@ impl Session {
         let ports = |s: &UdpSocket| s.local_addr().map(|a| a.port()).unwrap_or(0);
         let (control_port, timing_port) = (ports(&control), ports(&timing));
         let clock = rtp::Clock::new();
-        let _answering = AnswerTiming::start(timing.clone(), clock);
+        let answering = AnswerTiming::start(timing.clone(), clock);
         let mut s = Session {
             proto: t.proto,
             name: t.name.clone(),
@@ -1041,17 +1077,18 @@ impl Session {
             how: "",
             rtsp: c,
         };
-        match (secret, fair) {
+        let started = match (secret, fair) {
             (Some((_, how)), Some(fair)) => {
                 s.how = how;
-                s.start_legacy(t, &fair, control_port, timing_port).await?
+                s.start_legacy(t, &fair, control_port, timing_port).await
             }
             (Some((secret, how)), None) => {
                 s.how = how;
-                s.start_ap2(t, &secret, control_port, timing_port).await?
+                s.start_ap2(t, &secret, control_port, timing_port).await
             }
-            (None, _) => s.start_raop(t, auth, control_port, timing_port).await?,
-        }
+            (None, _) => s.start_raop(t, auth, control_port, timing_port).await,
+        };
+        started.map_err(|e| answering.why(e))?;
         if let Some(v) = o.volume {
             s.level = v.clamp(0.0, 100.0);
             s.send_volume().await?;

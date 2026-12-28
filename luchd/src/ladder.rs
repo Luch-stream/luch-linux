@@ -391,6 +391,9 @@ pub fn portal_refused(e: &str) -> bool {
         || e.contains(":venc:")
         || e.contains("GstVaPostProc:")
         || e.contains("could not link vapostproc")
+        // The X server's picture is in memory: what it is not negotiated with is vapostproc or the encoder after it
+        // (LUCH-DO: GStreamer 1.20 on an old radeon), and the error only names where it started.
+        || (e.contains("GstXImageSrc:") && e.contains("not-negotiated"))
 }
 
 /// What the first frames of a rung came to.
@@ -422,6 +425,8 @@ pub struct Start {
     /// A real first picture went out (a keyframe with a picture in it, not only parameter sets, nor the end of the
     /// wait for one).
     pictured: AtomicBool,
+    /// The biggest keyframe out so far, in bytes.
+    biggest: AtomicU32,
     /// `fail_after`: the encoder breaks on purpose after so many pictures out.
     pub fail_after: Option<u64>,
 }
@@ -443,6 +448,7 @@ impl Start {
             given: AtomicBool::new(false),
             unpictured: AtomicU32::new(0),
             pictured: AtomicBool::new(false),
+            biggest: AtomicU32::new(0),
             fail_after: n,
         };
         (std::sync::Arc::new(s), rx)
@@ -496,7 +502,8 @@ impl Start {
     }
 
     /// A keyframe went out (with a picture in it: `has_picture`).
-    pub fn keyframe(&self) {
+    pub fn keyframe(&self, bytes: usize) {
+        self.biggest.fetch_max(bytes as u32, Ordering::Relaxed);
         self.pictured.store(true, Ordering::Relaxed);
         self.begin();
     }
@@ -548,6 +555,12 @@ impl Start {
     /// Whether a real first picture went out.
     pub fn pictured(&self) -> bool {
         self.pictured.load(Ordering::Relaxed)
+    }
+
+    /// Whether every keyframe so far is too small for a picture of `pixels` with anything in it: a single colour takes
+    /// a bit or less a block (under 1 KB at 1080p), the plainest desktop tens of kilobytes.
+    pub fn flat(&self, pixels: u64) -> bool {
+        self.pictured() && u64::from(self.biggest.load(Ordering::Relaxed)) < pixels / 700
     }
 
     /// Whether a picture was given to the encoder.
@@ -674,6 +687,18 @@ pub fn has_picture(codec: &str, au: &[u8]) -> bool {
     };
     au.windows(4)
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && picture(w[3]))
+}
+
+/// luch-kms says it is ready to make pictures (its shaders built, its encoder open): its words before that are no sign
+/// of a broken encoder. An old GPU's driver builds the shaders for 14 s (LUCH-81), and the show moved to the processor
+/// one second after its first picture came out.
+pub const KMS_READY: &str = "luch-kms: shaders in ";
+/// How long luch-kms may prepare before the first-frame deadline counts all the same.
+pub const KMS_PREPARES: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Whether the wait for luch-kms' first picture counts yet: once it is `ready`, or was never going to say so.
+pub fn kms_counts(ready: bool, since: std::time::Duration) -> bool {
+    ready || since >= KMS_PREPARES
 }
 
 /// AV1's low-overhead OBUs: a frame (6), or a frame header (3) or tile group (4), is a picture.
@@ -1029,6 +1054,19 @@ mod tests {
         }
     }
 
+    /// luch-linux #48: KWin drew nothing into its DMA-BUFs, and the TV showed black.
+    #[test]
+    fn a_picture_of_one_colour_is_told_by_its_keyframes() {
+        let hd = 1920 * 1080;
+        let (s, _rx) = Start::new();
+        assert!(!s.flat(hd), "nothing out yet");
+        s.keyframe(900);
+        assert!(s.flat(hd));
+        s.keyframe(20_000);
+        s.keyframe(900);
+        assert!(!s.flat(hd), "there was a picture");
+    }
+
     #[test]
     fn a_failure_before_the_first_keyframe_is_a_refusal_and_after_it_is_not() {
         let (s, rx) = Start::new();
@@ -1049,11 +1087,11 @@ mod tests {
         );
 
         let (s, rx) = Start::new();
-        s.keyframe();
+        s.keyframe(9000);
         assert_eq!(*rx.borrow(), Begun::Started);
         assert!(!s.failed("encode: later"), "mid-show: not the ladder's");
         assert_eq!(s.begun(), Begun::Started);
-        s.keyframe();
+        s.keyframe(9000);
         assert_eq!(s.begun(), Begun::Started);
 
         // A still screen sent nothing: the show stopped waiting, and a later failure is the show's own.
@@ -1063,7 +1101,7 @@ mod tests {
         // A keyframe after a refusal does not undo it (the rung is being taken down).
         let (s, _rx) = Start::new();
         assert!(s.failed("encoder: no"));
-        s.keyframe();
+        s.keyframe(9000);
         assert!(matches!(s.begun(), Begun::Refused(_)));
         assert_eq!(Start::started(&Start::new().0).0.begun(), Begun::Started);
     }
@@ -1071,7 +1109,7 @@ mod tests {
     #[test]
     fn a_working_encoder_that_keeps_failing_broke_mid_show() {
         let (s, rx) = Start::new();
-        s.keyframe();
+        s.keyframe(9000);
         // A failure now and then is the show's own (said once in the log): the picture goes on.
         for _ in 1..BREAK_AFTER {
             assert!(!s.failed("encode: vaSyncSurface failed"));
@@ -1110,7 +1148,7 @@ mod tests {
             s.fed();
         }
         assert_eq!(s.begun(), Begun::Waiting);
-        s.keyframe();
+        s.keyframe(9000);
         for _ in 1..STALL_FRAMES {
             s.fed();
         }
@@ -1281,7 +1319,7 @@ mod tests {
             s.fed();
         }
         assert_eq!(s.unpictured(), STARVED_PICTURES);
-        s.keyframe();
+        s.keyframe(9000);
         for _ in 0..100 {
             s.fed();
         }
@@ -1316,7 +1354,7 @@ mod tests {
         assert_eq!(*rx.borrow(), Begun::Broke("no first picture".into()));
 
         let (s, rx) = Start::failing_after(None);
-        s.keyframe();
+        s.keyframe(9000);
         assert!(s.pictured());
         s.no_first_frame("too late");
         assert_eq!(
@@ -1329,7 +1367,7 @@ mod tests {
             !Start::started(&before).0.pictured(),
             "built again before its first picture: none yet"
         );
-        before.keyframe();
+        before.keyframe(9000);
         assert!(
             Start::started(&before).0.pictured(),
             "built again after it: it had its picture"
