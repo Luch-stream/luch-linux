@@ -106,6 +106,26 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<(String, bool)> {
     Some((e.error().to_string(), from_sink))
 }
 
+/// The first of `decoders` that `start` starts with. One listed by GStreamer may still not come up (LUCH-DQ: an
+/// nvav1dec that is there and is no working element); the next one then shows the picture. None without any; when
+/// none starts, the first one's words.
+fn first_that_starts<T>(
+    decoders: Vec<Decoder>,
+    mut start: impl FnMut(&Decoder) -> Result<T, String>,
+) -> Option<Result<T, String>> {
+    let mut first = None;
+    for d in &decoders {
+        match start(d) {
+            Ok(v) => return Some(Ok(v)),
+            Err(e) => {
+                eprintln!("[luch-recv] picture: {} does not start: {e}", d.name);
+                first.get_or_insert(e);
+            }
+        }
+    }
+    first.map(Err)
+}
+
 /// The decoder's queue: more units waiting than this, and it is behind (a slow processor, a machine busy elsewhere).
 const QUEUED: u64 = 8;
 
@@ -125,7 +145,20 @@ impl Video {
             .iter()
             .find(|c| c.0 == codec)
             .ok_or_else(|| format!("no decoder for {codec}"))?;
-        let dec = best_decoder(caps).ok_or_else(|| no_decoder(codec, &os_release()))?;
+        first_that_starts(decoders_for(caps), |dec| {
+            Video::with(codec, caps, parse, dec, cfg)
+        })
+        .unwrap_or_else(|| Err(no_decoder(codec, &os_release())))
+    }
+
+    /// The picture through the decoder `dec`.
+    fn with(
+        codec: &str,
+        caps: &str,
+        parse: &str,
+        dec: &Decoder,
+        cfg: &Config,
+    ) -> Result<Video, String> {
         let caps = match codec {
             AV1 => "video/x-av1,stream-format=obu-stream,alignment=tu".to_string(),
             _ => format!("{caps},stream-format=byte-stream,alignment=au"),
@@ -152,7 +185,7 @@ impl Video {
             &gst::Caps::from_str(&caps).map_err(|e| e.to_string())?,
         ));
         let shown = Arc::new(Shown::default());
-        *shown.decoder.lock().unwrap() = dec.name;
+        *shown.decoder.lock().unwrap() = dec.name.clone();
         // Whatever sink autovideosink picks keeps the picture's proportions when the window is resized.
         if let Some(sink) = pipeline.by_name("sink") {
             if let Ok(bin) = sink.clone().downcast::<gst::Bin>() {
@@ -187,9 +220,11 @@ impl Video {
             }
         }
         count_at_sink(&pipeline, &shown);
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| format!("cannot play: {e}"))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let why = bus_error(&pipeline).map_or(e.to_string(), |(w, _)| w);
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(format!("cannot play: {why}"));
+        }
         Ok(Video {
             pipeline,
             src,
@@ -604,6 +639,11 @@ pub fn decoders() -> Vec<Decoder> {
 
 /// The decoder for raw `caps` ("video/x-av1"), `mime` left for the caller.
 fn best_decoder(caps: &str) -> Option<Decoder> {
+    decoders_for(caps).into_iter().next()
+}
+
+/// Every decoder for raw `caps`, the best first.
+fn decoders_for(caps: &str) -> Vec<Decoder> {
     let caps = gst::Caps::new_empty_simple(caps);
     let mut list = gst::ElementFactory::factories_with_type(
         gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO,
@@ -617,7 +657,12 @@ fn best_decoder(caps: &str) -> Option<Decoder> {
             .is_some_and(|k| k.contains("Hardware"))
     };
     list.sort_by_key(|f| std::cmp::Reverse((hardware(f), f.rank())));
-    let f = list.first()?;
+    list.iter()
+        .map(|f| described(f, hardware(f), &caps))
+        .collect()
+}
+
+fn described(f: &gst::ElementFactory, hardware: bool, caps: &gst::Caps) -> Decoder {
     let template = |dir: gst::PadDirection| {
         f.static_pad_templates()
             .into_iter()
@@ -627,13 +672,13 @@ fn best_decoder(caps: &str) -> Option<Decoder> {
     };
     let sink = template(gst::PadDirection::Sink);
     let src = template(gst::PadDirection::Src);
-    Some(Decoder {
+    Decoder {
         mime: "",
         name: f.name().to_string(),
-        hardware: hardware(f),
-        max: sink.iter().find_map(|c| max_size(c, &caps)),
+        hardware,
+        max: sink.iter().find_map(|c| max_size(c, caps)),
         ten_bit: sink.iter().chain(&src).any(|c| ten_bit(&c.to_string())),
-    })
+    }
 }
 
 /// The largest width and height of `caps`' structures that take `media` (an int range, as the driver reports it).
@@ -682,6 +727,26 @@ mod tests {
         assert!(no_decoder(AVC, "ID=cachyos\nID_LIKE=arch\n").ends_with("install gst-libav"));
         assert!(no_decoder(AV1, "ID=altlinux\n").ends_with("install gst-libav"));
         assert!(no_decoder(AVC, "").ends_with("install GStreamer's libav plugin (gst-libav)"));
+    }
+
+    #[test]
+    fn a_decoder_that_does_not_start_gives_way_to_the_next() {
+        let two = || vec![dec(AV1, true), dec(AV1, false)];
+        let r = first_that_starts(two(), |d| {
+            if d.hardware {
+                Err("no property \"name\"".to_string())
+            } else {
+                Ok(d.hardware)
+            }
+        });
+        assert_eq!(r, Some(Ok(false)));
+        let r = first_that_starts::<()>(two(), |d| Err(format!("hardware {}", d.hardware)));
+        assert_eq!(
+            r,
+            Some(Err("hardware true".into())),
+            "the first one's words"
+        );
+        assert_eq!(first_that_starts::<()>(vec![], |_| Ok(())), None);
     }
 
     fn dec(mime: &'static str, hardware: bool) -> Decoder {
