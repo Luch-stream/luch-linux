@@ -13,6 +13,9 @@ const KINDS = [
     // This computer's Wi-Fi Direct is not ready: wpa_supplicant restarting while its Wi-Fi reconnects (luchd's words,
     // and NetworkManager's own from an older luchd).
     ['p2pNotReady', /Wi-Fi Direct on this computer isn.t ready|because device is not available|management interface is currently unavailable/i],
+    // An AirPlay TV's requests do not arrive: a firewall here ("did not answer" is in it too).
+    ['firewall', /a firewall here may block it/i],
+    ['castStall', /stopped taking the (picture|sound) over Google Cast/i],
     ['sleepOff', /sleep is off on the receiver/i],
     ['sleepOld', /too old to be put to sleep/i],
     // An AirPlay TV locked out after wrong codes, its wait said (before wrongCode: "wrong codes" is not a wrong code).
@@ -45,6 +48,8 @@ export function problemWords({gettext: _}) {
     return {
         noService: _('Luch’s service is not running on this computer. Start it: systemctl --user start luchd'),
         p2pNotReady: _('Wi-Fi Direct on this computer isn\'t ready (its Wi-Fi is reconnecting). Try again in a moment.'),
+        firewall: _('A firewall on this computer seems to block the TV. Allow UDP ports 47820–47839 from the local network, for example: sudo ufw allow 47820:47839/udp'),
+        castStall: _('The TV stopped playing over Google Cast. Show again another way (AirPlay or Miracast), or turn the sound off for this TV.'),
         sleepOff: _('This TV cannot be turned off from here yet. On the TV, open Luch › Settings › Turn off from a computer.'),
         sleepOld: _('This TV cannot be turned off from here: it needs Android 9 or newer.'),
         wrongCode: _('Wrong code. The TV shows a new one: do it again and type that.'),
@@ -78,8 +83,9 @@ export function problemKind(text) {
 /** The pairing step an AirPlay TV's failure names ("pin-start", "M2" ... "M6", "V2", "V4"), or null. */
 export function pairStep(text) {
     // The last one named: luchd puts it after the words, a TV's own name comes first.
-    const all = [...String(text ?? '').matchAll(/\((pin-start|M[246]|V[24])\)/g)];
-    return all.length ? all[all.length - 1][1] : null;
+    // With match: Qt's JavaScript has no matchAll (this file is the KDE widget's too).
+    const all = String(text ?? '').match(/\((pin-start|M[246]|V[24])\)/g);
+    return all ? all[all.length - 1].slice(1, -1) : null;
 }
 
 /** The refusal for a person: plain words and what to do, the text itself when it is not a known kind, null when

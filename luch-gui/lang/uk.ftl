@@ -194,6 +194,7 @@ report-send = Надіслати
 report-sending = Надсилаю…
 report-thanks = Дякуємо за відгук!
 report-thanks-number = Номер звіту: { $number }
+report-copy-number = Скопіювати номер
 report-thanks-later = Він надішлеться сам, щойно сервер стане доступним.
 report-cannot-send = Ця збірка не вміє надсилати звіти. Збережіть файл і надішліть його нам самі.
 report-join = ТБ «{ $tv }» повідомляє про проблему: опишіть її тут

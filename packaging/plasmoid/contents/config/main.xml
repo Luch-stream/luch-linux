@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What the widget keeps. SPDX-License-Identifier: GPL-3.0-or-later -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <!-- The way chosen by hand for a TV's screen, JSON: {row id: "airplay" | "cast" | "miracast" | "dlna"}. -->
+    <entry name="ways" type="String">
+      <default>{}</default>
+    </entry>
+  </group>
+</kcfg>

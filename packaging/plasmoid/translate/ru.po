@@ -4,7 +4,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: plasma_applet_toxblh.luch.panel\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-21 22:47+0000\n"
+"POT-Creation-Date: 2026-12-28 06:07+0000\n"
 "PO-Revision-Date: 2026-12-21 00:00+0000\n"
 "Last-Translator: Luch\n"
 "Language-Team: Russian\n"
@@ -192,6 +192,10 @@ msgid "Stop"
 msgstr "Остановить"
 
 #: packaging/plasmoid/contents/ui/main.qml
+msgid "Enter code"
+msgstr "Ввести код"
+
+#: packaging/plasmoid/contents/ui/main.qml
 msgid "Pick a screen"
 msgstr "Выбрать экран"
 
@@ -202,6 +206,14 @@ msgstr "Одно окно"
 #: packaging/plasmoid/contents/ui/main.qml
 msgid "Second screen"
 msgstr "Второй экран"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Connect with"
+msgstr "Подключаться через"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Automatic"
+msgstr "Автоматически"
 
 #: packaging/plasmoid/contents/ui/main.qml
 msgid "Luch is not installed"
@@ -254,6 +266,18 @@ msgid ""
 msgstr ""
 "Wi-Fi Direct на этом компьютере ещё не готов (его Wi-Fi переподключается). "
 "Повторите чуть позже."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"A firewall on this computer seems to block the TV. Allow UDP ports 47820–"
+"47839 from the local network, for example: sudo ufw allow 47820:47839/udp"
+msgstr "Похоже, брандмауэр этого компьютера не пропускает ТВ. Разрешите UDP-порты 47820–47839 из локальной сети, например: sudo ufw allow 47820:47839/udp"
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV stopped playing over Google Cast. Show again another way (AirPlay or "
+"Miracast), or turn the sound off for this TV."
+msgstr "ТВ перестал показывать через Google Cast. Покажите снова другим способом (AirPlay или Miracast) или выключите звук для этого ТВ."
 
 #: packaging/plasmoid/contents/ui/plain.mjs
 msgid ""

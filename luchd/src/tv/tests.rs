@@ -299,6 +299,30 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
         mirror_way(&cast[0], "cast:b", "audio").unwrap().id,
         "cast:b"
     );
+    // A Cast that stood still mid-show gives way to the next way that shows the screen; its sound alone stays.
+    let stuck = group([
+        airplay("airplay:lg48", "192.168.1.58"),
+        entry(Kind::Cast, "cast:lg48", "192.168.1.58"),
+    ]);
+    assert_eq!(
+        mirror_way(&stuck[0], "cast:lg48", "mirror").unwrap().id,
+        "cast:lg48"
+    );
+    cast_stalled("cast:lg48");
+    assert_eq!(
+        mirror_way(&stuck[0], "cast:lg48", "mirror").unwrap().id,
+        "airplay:lg48"
+    );
+    assert_eq!(
+        named_way(&stuck[0], "cast:lg48", "mirror").unwrap().id,
+        "cast:lg48",
+        "named by hand it is taken all the same"
+    );
+    assert!(named_way(&stuck[0], "cast:other", "mirror").is_none());
+    assert_eq!(
+        mirror_way(&stuck[0], "cast:lg48", "audio").unwrap().id,
+        "cast:lg48"
+    );
     // AirPlay named by hand ("Other ways…") is taken for both.
     assert_eq!(
         mirror_way(&cast[0], "airplay:b", "mirror").unwrap().id,
@@ -3259,6 +3283,27 @@ mod dlna_screen {
         })
         .await
         .expect("the row no longer mirrors");
+    }
+
+    /// LUCH-DP: a TV that fetches the screen and answers Play much later is a TV that plays it.
+    #[tokio::test]
+    async fn a_dlna_tv_slow_to_answer_play_still_shows_the_screen() {
+        let _seen = crate::p2p::sightings::isolated().await;
+        let tvs = Tvs::new();
+        let fake = dlna_tv(&tvs).await;
+        fake.av.lock().unwrap().slow_play = Duration::from_secs(12);
+        let Some((client, _server, dest)) = luchd_with(tvs).await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let id = first_row(&client, &dest).await;
+        call(&client, &dest, "Mirror", &(id.as_str(), "monitor"))
+            .await
+            .unwrap();
+        assert!(row_mirroring(&client, &dest, &id).await, "it shows");
+        call(&client, &dest, "StopMirror", &(id.as_str()))
+            .await
+            .unwrap();
     }
 
     /// Stopped with the TV's remote: the show ends here too.

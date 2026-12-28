@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: luch\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-21 22:44+0000\n"
+"POT-Creation-Date: 2026-12-28 06:07+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -163,6 +163,18 @@ msgstr ""
 msgid ""
 "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try "
 "again in a moment."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"A firewall on this computer seems to block the TV. Allow UDP ports 47820–"
+"47839 from the local network, for example: sudo ufw allow 47820:47839/udp"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV stopped playing over Google Cast. Show again another way (AirPlay or "
+"Miracast), or turn the sound off for this TV."
 msgstr ""
 
 #: gnome-extension/luch@toxblh.github.io/plain.js
@@ -857,6 +869,10 @@ msgstr ""
 
 #: gnome-extension/luch@toxblh.github.io/words.js
 msgid "Copy description"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Copy the number"
 msgstr ""
 
 #: gnome-extension/luch@toxblh.github.io/words.js

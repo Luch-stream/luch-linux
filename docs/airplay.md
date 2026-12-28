@@ -426,6 +426,14 @@ media keys).
   says to set it to "Everyone" or "Anyone on the same network" (Home app on iPhone: Home Settings, Speakers & TV;
   on the TV: its AirPlay settings).
 
+## Firewall
+
+The device sends UDP to this computer: its timing requests (an LG TV answers no `SETUP` until they are answered) and,
+for the sound, what it wants sent again. Luch listens for them on ports 47820-47839 (another port only when all of
+those are taken), so one rule is enough: `sudo ufw allow 47820:47839/udp`, or `sudo firewall-cmd --permanent
+--add-port=47820-47839/udp`. When a `SETUP` is not answered and no timing request arrived, the failure names the
+firewall.
+
 ## Real-device test
 
 `luchctl list` shows AirPlay devices as `airplay`; `luchctl mirror <r> audio` plays; `luchctl volume <r> 20`,

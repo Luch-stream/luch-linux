@@ -3065,6 +3065,10 @@ fn portal_in_memory() -> bool {
     }
 }
 
+/// How long the first pictures of a portal's DMA-BUF capture may be of one colour before the frames are asked for in
+/// memory.
+const BLACK_FOR: Duration = Duration::from_millis(1500);
+
 /// A distribution's family, for the names of its packages (install.sh's families).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Family {
@@ -5223,7 +5227,7 @@ fn wire(
                     // Started before it goes: what the receiver sees has begun (ladder.rs). Parameter sets alone are
                     // no picture.
                     if key && crate::ladder::has_picture(codec, &map[..]) {
-                        started.keyframe();
+                        started.keyframe(map.len());
                     }
                     if let Some(f) = dump.as_ref() {
                         use std::io::Write;
@@ -5319,7 +5323,7 @@ fn wire(
                         }
                         let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
                         if idr && crate::ladder::has_picture(codec, bytes) {
-                            started.keyframe();
+                            started.keyframe(bytes.len());
                         }
                         video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
                     };
@@ -5689,6 +5693,8 @@ struct KmsChild {
     said: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// Set when its stderr closed: every line it wrote is in `said`.
     done: Arc<AtomicBool>,
+    /// It said it is prepared: its shaders are built and its encoder is open (ladder::KMS_READY).
+    ready: Arc<AtomicBool>,
 }
 
 /// Lines of luch-kms' stderr kept for the words of its end.
@@ -5756,6 +5762,14 @@ fn signal_name(n: i32) -> String {
 }
 
 impl Grabber {
+    /// Whether it is prepared to make pictures; a helper on a socket does not say, and is taken for ready.
+    fn ready(&self) -> bool {
+        match &self.kind {
+            GrabberKind::Child(c) => c.ready.load(Ordering::SeqCst),
+            GrabberKind::Socket(_) => true,
+        }
+    }
+
     /// An IDR, when the gate has one pending and lets it through.
     fn kick(&self) {
         self.kick.kick();
@@ -5904,6 +5918,28 @@ fn kms_older() -> String {
          it (on a Steam Deck: the Install Luch shortcut in Desktop Mode, Reinstall). The other modes work meanwhile",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// The words for a luch-kms file older than this luchd.
+fn kms_older_file(exe: &std::path::Path) -> String {
+    format!(
+        "{} is older than luchd {}: install Luch again to update it",
+        exe.display(),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Whether luch-kms (`exe`) takes `--colour` (0.8.2 and later), by its own help. One that cannot be asked is started
+/// as it is: what is wrong with it is said then.
+fn kms_takes_colour(exe: &std::path::Path) -> bool {
+    std::process::Command::new(exe)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_or(true, |o| {
+            let help = [o.stdout, o.stderr].concat();
+            help.is_empty() || String::from_utf8_lossy(&help).contains("--colour")
+        })
 }
 
 /// The helper's answer to the hello, read within KMS_HELLO_WAIT: its words for the log, or why the fast mode cannot go.
@@ -6059,6 +6095,18 @@ fn spawn_kms(
             if let Some(missing) = kms_missing() {
                 return Err(missing);
             }
+            // One left from before an update (a file of its own in PATH, an unfinished install) does not
+            // know the option: SDR as it always sent, as over the socket (LUCH-DF).
+            let opts = match pic.hdr {
+                Some(hdr) if !kms_takes_colour(&exe) => {
+                    eprintln!("[luchd] fast mode without HDR: {}", kms_older_file(&exe));
+                    if hdr {
+                        return Err(kms_older_file(&exe));
+                    }
+                    kms_options(&Picture { hdr: None, ..pic })
+                }
+                _ => opts,
+            };
             let args: Vec<&str> = opts.split(' ').collect();
             kms_child(&exe, &args)?
         }
@@ -6095,14 +6143,18 @@ fn kms_child(exe: &std::path::Path, args: &[&str]) -> Result<KmsIo, String> {
         Arc::<Mutex<std::collections::VecDeque<String>>>::default(),
         Arc::new(AtomicBool::new(false)),
     );
+    let ready = Arc::new(AtomicBool::new(false));
     if let Some(err) = child.stderr.take() {
-        let (said, done) = (said.clone(), done.clone());
+        let (said, done, ready) = (said.clone(), done.clone(), ready.clone());
         let _ = std::thread::Builder::new()
             .name("luch-kms-stderr".into())
             .spawn(move || {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
                     eprintln!("{line}");
+                    if line.starts_with(crate::ladder::KMS_READY) {
+                        ready.store(true, Ordering::SeqCst);
+                    }
                     let mut s = said.lock().unwrap();
                     if s.len() == KMS_LINES {
                         s.pop_front();
@@ -6118,6 +6170,7 @@ fn kms_child(exe: &std::path::Path, args: &[&str]) -> Result<KmsIo, String> {
         process: Mutex::new(child),
         said,
         done,
+        ready,
     });
     Ok((GrabberKind::Child(child), Box::new(out), Box::new(to)))
 }
@@ -6186,7 +6239,7 @@ impl Grabber {
                 // The rung has started (ladder.rs), told before the frame goes: once the receiver has it, the show
                 // has begun. Parameter sets alone are no picture.
                 if idr && crate::ladder::has_picture(codec, &buf) {
-                    started.keyframe();
+                    started.keyframe(buf.len());
                 }
                 video.send_frame(
                     &buf,
@@ -7563,6 +7616,15 @@ pub async fn run(
         // Said once, that this rung's first picture went out (only its absence was said before: LUCH-7T/7U's log could
         // not tell whether a picture was shown).
         let mut said_first = false;
+        // Plasma's DMA-BUFs once looked at for a picture of one colour: KWin 6.8 on Intel fails to draw into some
+        // ("GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT"), and the TV showed black with no error anywhere (luch-linux #48).
+        let mut black_from: Option<std::time::Instant> = None;
+        let mut looked = t.kms
+            || t.audio_only
+            || in_memory
+            || gs.is_some()
+            || encoding != Encoding::Va
+            || !on_kde();
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
         // luch-kms crashed mid-show and starts again at this rung (kms_gone).
@@ -7582,8 +7644,13 @@ pub async fn run(
             tokio::select! {
                 _ = deadline.tick(), if !t.audio_only && !started.pictured() => {
                     // Pictures go in where the encoder is seen to get them (wire's FFmpeg encoders count them, a probe
-                    // on GStreamer's sees the first); luch-kms grabs the scanout itself.
-                    let fed = started.given() || t.kms;
+                    // on GStreamer's sees the first); luch-kms grabs the scanout itself, once it is prepared.
+                    let fed = started.given()
+                        || (t.kms
+                            && crate::ladder::kms_counts(
+                                kms.as_ref().is_none_or(|k| k.ready()),
+                                rung_from.elapsed(),
+                            ));
                     let ms = rung_from.elapsed().as_millis() as u64;
                     let drawn = screen_state.off() != Some(true);
                     let verdict = first.quiet(ms, drawn && fed);
@@ -7620,6 +7687,38 @@ pub async fn run(
                     }
                 }
                 _ = second.tick() => {
+                    if !looked && started.pictured() {
+                        let since = *black_from.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() < BLACK_FOR {
+                            // Asked again, so that a picture drawn meanwhile makes a keyframe of its own.
+                            idr.request();
+                        } else {
+                            looked = true;
+                            if started.flat(u64::from(size.width) * u64::from(size.height)) {
+                                eprintln!("[luchd] {}: the compositor's DMA-BUFs show one colour; building the capture with the frames in memory", t.name);
+                                let _ = p.set_state(gst::State::Null);
+                                let _ = drain_bus(&mut bus);
+                                go_on(&video, &audio);
+                                let (s, b) = Start::started(&started);
+                                (started, begun) = (s, b);
+                                first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
+                                match start_capture(source.clone(), true, started.clone()).await {
+                                    Ok((np, nh, mem)) => {
+                                        (p, need_head, in_memory) = (np, nh, mem);
+                                        bus = p.bus().unwrap().stream();
+                                        idr.request();
+                                        need_head.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        if primary_in {
+                                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                        }
+                                        break Err(e.into());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !said_first && !t.audio_only && started.pictured() {
                         said_first = true;
                         eprintln!(

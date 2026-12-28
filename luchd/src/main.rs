@@ -1206,6 +1206,11 @@ impl Luch {
     ) -> fdo::Result<()> {
         // When the show was asked for: what a slow start waited for is told from here.
         eprintln!("[luchd] mirror {id}: asked for ({source})");
+        // The way named by hand and no other, the row's own too ("Connect with", `mirror --way`).
+        let (id, by_hand) = match id.strip_prefix("way:") {
+            Some(way) => (way.to_string(), true),
+            None => (id, false),
+        };
         let unusable = mirror::kms_unusable();
         let source = match without_kms(
             &source,
@@ -1238,7 +1243,12 @@ impl Luch {
         if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
             let need = if source == "audio" { "audio" } else { "mirror" };
             let row = g.ways[0].id.clone();
-            match tv::mirror_way(g, &id, need) {
+            let way = if by_hand {
+                tv::named_way(g, &id, need).or_else(|| tv::mirror_way(g, &id, need))
+            } else {
+                tv::mirror_way(g, &id, need)
+            };
+            match way {
                 Some(w) if w.kind == tv::Kind::Luch => id = w.id.clone(),
                 Some(w) if w.kind == tv::Kind::Cast => {
                     let d = self
@@ -1604,8 +1614,11 @@ impl Luch {
         } else {
             mirror::portal_source_types().await
         };
+        // The fast mode without its permission (an install without sudo, an update) only fails.
+        let no_fast = mirror::kms_permission_missing().is_some();
         mirror::available_sources()
             .into_iter()
+            .filter(|s| !(no_fast && s.starts_with("fast")))
             .filter(|s| !(x11 && *s == "virtual"))
             .filter(|s| mirror::portal_gives(s, portal))
             .map(String::from)
@@ -5227,7 +5240,8 @@ async fn mirror_from_tray(conn: Connection, id: String) {
         return;
     };
     let luch = luch.get().await;
-    let source = luch.sources().await.into_iter().next();
+    // The screen as it is: never a second one, which comes before the portal's in the list.
+    let source = (luch.sources().await.into_iter()).find(|s| s != "virtual");
     let source = source.unwrap_or_else(|| "monitor".into());
     if let Err(e) = luch.mirror(id, source, &conn).await {
         eprintln!("[luchd] show from the tray: {e}");
@@ -7288,6 +7302,54 @@ async fn note_dropped_frames(st: Shared, row: String, name: String, media: tv::c
     }
 }
 
+/// Watches a Cast Streaming show with sound: a TV that stops taking the picture or the sound while it goes on with the
+/// other stands still for good, so the show ends in words, and the TV's next show goes another way when it has one
+/// (`tv::cast_stalled`).
+async fn watch_stall(
+    st: Shared,
+    conn: Connection,
+    row: String,
+    d: tv::Device,
+    media: tv::cast_stream::Media,
+    stop: mpsc::Sender<mirror::Ctl>,
+) {
+    let mut seen = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let playing = (st.lock().await.mirrors.get(&row)).is_some_and(|c| c.same_channel(&stop));
+        if !playing {
+            return;
+        }
+        let Some(what) = media.stalled() else {
+            seen = 0;
+            continue;
+        };
+        // Twice in a row: not a moment's hiccup.
+        seen += 1;
+        if seen < 2 {
+            continue;
+        }
+        eprintln!(
+            "[luchd] {}: the TV stopped taking the {what} over Google Cast: {}",
+            d.name,
+            media.stats()
+        );
+        tv::cast_stalled(&d.id);
+        let _ = stop.send(mirror::Ctl::Stop).await;
+        mirror_failed(
+            &conn,
+            &row,
+            &format!(
+                "{} stopped taking the {what} over Google Cast: show again (over AirPlay or Miracast if the TV has \
+                 them), or turn the sound off for this TV",
+                d.name
+            ),
+        )
+        .await;
+        return;
+    }
+}
+
 /// Mirrors to a TV with Google Cast and no Luch (docs/other-tvs.md): the same capture modes, the media through a Cast
 /// Streaming session (tv/cast_stream) instead of Luch's UDP. `row` is the TV's row; `d` its Cast way.
 async fn start_cast_mirror(
@@ -7432,7 +7494,17 @@ async fn start_cast_mirror(
         s.mirrors.insert(row.to_string(), stop_tx.clone());
         s.stats.insert(row.to_string(), stats.clone());
         s.sources.insert(row.to_string(), source_name.to_string());
-        s.casts.insert(row.to_string(), started.media);
+        s.casts.insert(row.to_string(), started.media.clone());
+    }
+    if started.media.video.is_some() && started.media.audio.is_some() {
+        tokio::spawn(watch_stall(
+            st.clone(),
+            conn.clone(),
+            row.to_string(),
+            d,
+            started.media,
+            stop_tx.clone(),
+        ));
     }
     changed(conn).await;
     tokio::spawn(run_session(
@@ -7922,7 +7994,8 @@ async fn start_dlna_screen(
     let title = format!("Luch: {}", o.host);
     let mut capture_ended = false;
     let played = {
-        let play = tv::dlna::play_screen(&d, &url, &title, http);
+        let fetched = || stream.fetched();
+        let play = tv::dlna::play_screen(&d, &url, &title, http, &fetched);
         tokio::pin!(play);
         tokio::select! {
             r = &mut play => Some(r),

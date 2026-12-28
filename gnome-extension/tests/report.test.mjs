@@ -7,7 +7,7 @@ import Reporter from '../luch@toxblh.github.io/report.js';
 import {words} from '../luch@toxblh.github.io/words.js';
 import {translator} from './gettext.mjs';
 
-const T = {reportShow: 'Show the file', reportCopy: 'Copy description', reportIssue: 'Open an issue',
+const T = {reportShow: 'Show the file', reportCopy: 'Copy description', reportCopyNumber: 'Copy the number', reportIssue: 'Open an issue',
     reportSend: 'Send', reportSending: 'Sending…', reportThanks: 'Thanks!', reportThanksNumber: n => `Number ${n}`,
     reportThanksLater: 'Later by itself.', reportFilesNotSent: names => `Not ${names.join(', ')}`,
     reportCannotSend: 'Cannot send.', reportBody: file => `${file} in Downloads`,
@@ -38,14 +38,16 @@ function fixture(answer, reply = Promise.resolve([JSON.stringify(REPORT)]), send
     return {reporter: new Reporter(proxy, ui, os, T), calls, shown, busy, failures, desk, sent, said, forms};
 }
 
-test('Send makes the report to be sent and sends it at once, then thanks with its number and only Close', async () => {
+test('Send makes the report to be sent and sends it at once, then thanks with its number to copy', async () => {
     const f = fixture({text: '  HEVC stutters \n', hide: true});
     await f.reporter.run();
     assert.deepEqual(f.calls, [['HEVC stutters', false, {files: [], send: true}]], 'hidden names: keep_names false');
     assert.deepEqual(f.sent, [REPORT.path]);
     assert.deepEqual(f.shown.map(s => [s.text, s.labels]), [['Sending…', []]], 'no file, no number before it is in');
-    assert.deepEqual(f.said.map(s => [s.text, s.labels]), [['Sending…', []], ['Thanks!\nNumber LUCH-7F3C0A1B', []]]);
+    assert.deepEqual(f.said.map(s => [s.text, s.labels]), [['Sending…', []], ['Thanks!\nNumber LUCH-7F3C0A1B', ['Copy the number']]]);
     assert.deepEqual(f.desk, []);
+    f.said.at(-1).list[0][1]();
+    assert.deepEqual(f.desk, [['copy', 'LUCH-7F3C0A1B']]);
     assert.deepEqual(f.busy, [true, false]);
 });
 

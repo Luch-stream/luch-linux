@@ -54,13 +54,23 @@ impl Soap {
 
     /// Calls `action`; the response body, or the UPnP error (code and description) as text.
     pub async fn call(&self, action: &str, args: &[(&str, &str)]) -> Result<String, String> {
+        self.call_within(action, args, Duration::from_secs(5)).await
+    }
+
+    /// `call`, waiting for the answer as long as `within`.
+    async fn call_within(
+        &self,
+        action: &str,
+        args: &[(&str, &str)],
+        within: Duration,
+    ) -> Result<String, String> {
         let res = self
             .http
             .post(&self.url)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header("SOAPAction", format!("\"{}#{action}\"", self.ty))
             .body(envelope(&self.ty, action, args))
-            .timeout(Duration::from_secs(5))
+            .timeout(within)
             .send()
             .await
             .map_err(|e| format!("{action}: {e}"))?;
@@ -216,7 +226,7 @@ pub async fn play(
     http: &reqwest::Client,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let meta = didl(&m);
-    play_with(d, m, meta, http, false).await
+    play_with(d, m, meta, http, false, &|| false).await
 }
 
 /// Starts this computer's sound on the renderer: `m` is the live stream's link, `f` its format.
@@ -227,16 +237,18 @@ pub async fn play_live(
     http: &reqwest::Client,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let meta = didl_live(&m, f);
-    play_with(d, m, meta, http, true).await
+    play_with(d, m, meta, http, true, &|| false).await
 }
 
-/// Starts this computer's screen on the renderer: `url` is its live MPEG-TS (live_ts.rs). A TV that does not take it
+/// Starts this computer's screen on the renderer: `url` is its live MPEG-TS (live_ts.rs), `fetched` whether it fetches
+/// it. A TV that does not take it
 /// (UPnP 714 and the like) says so in words (`live_ts::LIVE_REFUSED`, with what it answered), after its name.
 pub async fn play_screen(
     d: &Device,
     url: &str,
     title: &str,
     http: &reqwest::Client,
+    fetched: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let m = Media {
         url: url.to_string(),
@@ -246,7 +258,7 @@ pub async fn play_screen(
         ..Default::default()
     };
     let meta = didl_screen(url, title);
-    play_with(d, m, meta, http, true)
+    play_with(d, m, meta, http, true, fetched)
         .await
         .map_err(|e| format!("{} {} ({e})", d.name, super::live_ts::LIVE_REFUSED))
 }
@@ -257,6 +269,7 @@ async fn play_with(
     meta: String,
     http: &reqwest::Client,
     live: bool,
+    fetched: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Control::Dlna {
         av_transport,
@@ -271,13 +284,14 @@ async fn play_with(
     let rc = rendering.as_ref().map(|(u, t)| Soap::new(http, u, t));
     // Some TVs take a new link only when stopped; when nothing plays they answer 701, which is fine.
     let _ = av.call("Stop", &[("InstanceID", "0")]).await;
-    av.call(
+    av.call_within(
         "SetAVTransportURI",
         &[
             ("InstanceID", "0"),
             ("CurrentURI", &m.url),
             ("CurrentURIMetaData", &meta),
         ],
+        LINK_ANSWER,
     )
     .await?;
     // Where it starts goes before Play (AVTransport lets a stopped renderer seek), so a show paused at 0:30 and cast
@@ -295,11 +309,54 @@ async fn play_with(
             )
             .await
             .is_ok();
-    av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
-        .await?;
+    if live {
+        start_live(&av, fetched).await?;
+    } else {
+        av.call_within("Play", &[("InstanceID", "0"), ("Speed", "1")], LINK_ANSWER)
+            .await?;
+    }
     let (s, ends, states) = session();
     tokio::spawn(run(av, rc, ends, m, sought, live));
     Ok((s, states))
+}
+
+/// How long a new link and its first Play may take: a TV may fetch the link before it answers, and one on Wi-Fi with a
+/// far server takes over 5 s for it (LUCH-3S, as on Windows).
+const LINK_ANSWER: Duration = Duration::from_secs(20);
+/// How long a TV may take to answer Play of a live stream, and how long one that fetches it already is waited for.
+const LIVE_PLAY: Duration = Duration::from_secs(30);
+const LIVE_FETCHING: Duration = Duration::from_secs(5);
+
+/// Play of a live stream: some TVs answer only once they have buffered enough to play it, which a live stream fills
+/// no faster than it is made (LUCH-DP: one was fetching the screen for 5 s when it was given up on). One that has
+/// `fetched` it took the link: the show goes on, and its answer is heard on the side. A refusal is one at any time.
+async fn start_live(av: &Soap, fetched: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    let (tx, mut answer) = tokio::sync::oneshot::channel();
+    let soap = Soap {
+        http: av.http.clone(),
+        url: av.url.clone(),
+        ty: av.ty.clone(),
+    };
+    tokio::spawn(async move {
+        let r = soap
+            .call_within("Play", &[("InstanceID", "0"), ("Speed", "1")], LIVE_PLAY)
+            .await;
+        if let Err(Err(late)) = tx.send(r) {
+            eprintln!("[luchd] a TV that fetches the live stream answered at last: {late}");
+        }
+    });
+    let from = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(250), &mut answer).await {
+            Ok(r) => {
+                return r
+                    .unwrap_or_else(|_| Err("Play: no answer".into()))
+                    .map(|_| ())
+            }
+            Err(_) if from.elapsed() >= LIVE_FETCHING && fetched() => return Ok(()),
+            Err(_) => {}
+        }
+    }
 }
 
 /// Stops the renderer, on a request of its own: what a start that was let go of left playing.
