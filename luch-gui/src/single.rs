@@ -23,6 +23,8 @@ pub enum Action {
     Show,
     /// Come to the front with the settings open.
     Settings,
+    /// Come to the front with the devices to ask for their screen.
+    Ask,
     /// Close: Luch is being quit.
     Quit,
 }
@@ -102,6 +104,7 @@ impl Application {
     ) {
         let action = match action_name.as_str() {
             "settings" => Action::Settings,
+            "ask" => Action::Ask,
             "quit" => Action::Quit,
             _ => Action::Show,
         };

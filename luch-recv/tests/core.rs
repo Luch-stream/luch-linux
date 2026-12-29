@@ -196,6 +196,8 @@ async fn senders_of_both_families_pair_and_show_on_one_port() {
             "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30}}))
             .await;
         let ready = c.until("ready").await.unwrap();
+        // What luchd reads on the bus after a yes to its request (PROTOCOL.md 4n).
+        assert!(running.receiver.showing().is_some());
         let before = seen.lock().unwrap().units.len();
         let mut video = testing::Media::new(&ready, "video_port", host).unwrap();
         let mut au = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 5];
@@ -209,6 +211,7 @@ async fn senders_of_both_families_pair_and_show_on_one_port() {
         c.send(json!({"t": "stop"})).await;
         drop(c);
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(running.receiver.showing(), None);
     }
     drop(running);
     let _ = std::fs::remove_dir_all(dir);
@@ -435,6 +438,33 @@ async fn sound_and_no_picture_is_said_and_unsaid() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(says("down no_picture"), "{:?}", seen.lock().unwrap().told);
+    drop(running);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `Showing` answers under the names luchd calls it by (its asker.rs), with nothing shown: empty.
+#[cfg(feature = "desktop")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bus_says_that_nothing_is_shown() {
+    use luch_recv::bus;
+    use zbus::connection::Builder;
+    let (running, _codes, _seen, dir) = receiver().await;
+    let (a, b) = tokio::net::UnixStream::pair().unwrap();
+    let server = Builder::unix_stream(a)
+        .server(zbus::Guid::generate())
+        .unwrap()
+        .p2p();
+    let server = bus::at(server, running.receiver.clone()).unwrap().build();
+    let client = Builder::unix_stream(b).p2p().build();
+    let (_server, client) = tokio::try_join!(server, client).unwrap();
+    let shown: String = client
+        .call_method(None::<&str>, bus::PATH, Some(bus::NAME), "Showing", &())
+        .await
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_eq!(shown, "");
     drop(running);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -148,6 +148,11 @@ it starts `luch-recv` as the user service `luch-recv.service`, now and at every 
 computer as "<host> · Luch". The first time a sender connects, a notification shows the six-digit code to type on
 it. Details in [luch-recv/README.md](../luch-recv/README.md).
 
+**Ask for another device's screen.** *Ask for the screen* (Luch's window, the tray's menu, the GNOME menu, the KDE
+widget, or `luchctl ask [name]`) lists the computers and phones nearby that can be asked. Its person allows it there,
+and the screen comes here; nobody has to start the show on that side. It works with a device whose screen was shown
+here once before. This computer's receiver is started for it when it is off.
+
 **Your own front-end:** everything is on the session bus, see [dbus.md](dbus.md) (also `Info`,
 `SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,
 `LearnWake`, `SetWake`).

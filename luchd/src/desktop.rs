@@ -145,6 +145,18 @@ pub async fn start_receiver() {
     }
 }
 
+/// Starts receiving on this computer for now, switched on or not: it asks another device for its screen.
+pub async fn run_receiver() -> Result<(), String> {
+    if flatpak() {
+        return Err("no systemctl in a Flatpak".into());
+    }
+    match systemctl(&["--user", "start", RECEIVER]).await {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Stops receiving on this computer for now (Quit): switched on, it is back with the next start.
 pub async fn stop_receiver() {
     // Nothing to tell: without systemd or the unit there is no receiver service to stop.

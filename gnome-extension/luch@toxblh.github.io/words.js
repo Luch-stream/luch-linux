@@ -133,5 +133,8 @@ export function words({gettext: _, ngettext, pgettext}, reason = e => String(e))
         reportPick: _('Files for the report'),
         reportNotSent: e => fill(_('Not sent: %s.'), reason(e)),
         close: _('Close'),
+        askScreen: _('Ask for the screen'),
+        askLooking: _('Looking for devices…'),
+        askNone: _('No device to ask: open Luch on it, on this network'),
     };
 }

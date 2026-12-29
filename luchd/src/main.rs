@@ -14,6 +14,7 @@ macro_rules! eprintln {
 }
 
 mod airplay;
+mod asker;
 mod asks;
 mod attention;
 mod camera;
@@ -216,6 +217,10 @@ struct State {
     /// TVs asking for this screen whose question is up (asks.rs, PROTOCOL.md 4n): receiver id -> what it is (for
     /// ScreenAsks) and the way back for AnswerScreenAsk.
     screen_asks: HashMap<String, (Value, oneshot::Sender<luch_proto::screen_ask::Person>)>,
+    /// The devices that can be asked for their screen, as ScreenSources found them last (asker.rs), and the one being
+    /// asked.
+    screen_sources: Vec<asker::Source>,
+    screen_request: Option<asker::Asking>,
     /// Paired TVs whose person is reporting a problem there (PROTOCOL.md 6d), newest last: {id, name, report,
     /// number, time}, for TvReports.
     tv_reports: Vec<Value>,
@@ -3018,7 +3023,7 @@ impl Luch {
         let mut st = self.st.lock().await;
         let offered = st.screen_asks.get(&id).map(|(v, _)| v["always"] == true);
         match offered {
-            None => return Err(fdo::Error::InvalidArgs(format!("no TV asking as {id}"))),
+            None => return Err(fdo::Error::InvalidArgs(format!("nobody asking as {id}"))),
             // Allow always only where the question offers it (not under "ask every time").
             Some(false) if person == Person::AllowAlways => {
                 return Err(fdo::Error::InvalidArgs(
@@ -3052,6 +3057,66 @@ impl Luch {
         asks::set(&dir, &id, new, always && old == new)
             .map_err(|e| fdo::Error::Failed(e.to_string()))
     }
+
+    /// The devices whose screen can be asked for, to be shown here (PROTOCOL.md 4n), looked for now (a second or two),
+    /// as a JSON array of {id, name, paired, hint}: `hint` says what to do with one that is not paired yet.
+    async fn screen_sources(&self) -> fdo::Result<String> {
+        let found = asker::look(&self.sender_id)
+            .await
+            .map_err(fdo::Error::Failed)?;
+        let rows = asker::rows(&found, &discovery::own_dir(), asker::lang());
+        self.st.lock().await.screen_sources = found;
+        Ok(rows.to_string())
+    }
+
+    /// Asks a device of ScreenSources for its screen; how it goes comes as ScreenRequestChanged. One at a time: an
+    /// earlier request is withdrawn.
+    async fn request_screen(
+        &self,
+        id: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        let known = |s: &State| s.screen_sources.iter().find(|x| x.at.id == id).cloned();
+        let mut source = known(&*self.st.lock().await);
+        if source.is_none() {
+            self.screen_sources().await?;
+            source = known(&*self.st.lock().await);
+        }
+        let source = source.ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("no device {id} to ask for its screen"))
+        })?;
+        let old = self.st.lock().await.screen_request.take();
+        if let Some(old) = old {
+            old.withdraw().await;
+        }
+        let new = asker::Asking::start(conn.clone(), source);
+        // Another call may have come in between.
+        let raced = self.st.lock().await.screen_request.replace(new);
+        if let Some(raced) = raced {
+            raced.withdraw().await;
+        }
+        Ok(())
+    }
+
+    /// Withdraws the request to that device: its question goes away there.
+    async fn cancel_screen_request(&self, id: String) {
+        let asking = {
+            let mut s = self.st.lock().await;
+            s.screen_request.take_if(|a| a.id == id)
+        };
+        if let Some(a) = asking {
+            a.withdraw().await;
+        }
+    }
+
+    /// A request for a device's screen moved on: `state` is JSON {state, name, text, reason, retry_s, detail}
+    /// (docs/dbus.md), `text` for the person.
+    #[zbus(signal)]
+    async fn screen_request_changed(
+        e: &SignalEmitter<'_>,
+        id: &str,
+        state: &str,
+    ) -> zbus::Result<()>;
 
     /// A paired TV asks for this screen and its person is asked: `always` when Allow always is offered.
     #[zbus(signal)]
@@ -3130,6 +3195,15 @@ impl Luch {
 }
 
 impl Luch {
+    /// ScreenRequestChanged (asker.rs).
+    async fn tell_screen_request(conn: &Connection, id: &str, state: &Value) {
+        let luch = conn.object_server().interface::<_, Luch>(p::DBUS_PATH);
+        if let Ok(iface) = luch.await {
+            let _ =
+                Luch::screen_request_changed(iface.signal_emitter(), id, &state.to_string()).await;
+        }
+    }
+
     /// `Cast`, from D-Bus or luchd itself (`caller`: the D-Bus caller's unique name, whose MediaGo it gets).
     async fn cast_from(
         &self,
@@ -5131,7 +5205,7 @@ async fn window_installed(conn: Connection) -> bool {
 }
 
 /// Opens the window, or brings the running one forward (`org.freedesktop.Application`; the bus starts it if need be),
-/// with an `action` of its own where given: "settings", "quit".
+/// with an `action` of its own where given: "settings", "ask", "quit".
 async fn ask_window(conn: Connection, action: Option<&str>, token: Option<String>) {
     let mut data: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
     if let Some(token) = token {
@@ -5349,6 +5423,10 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>, upd: Updates) {
                 }
                 tray::Asked::Settings(token) => {
                     tokio::spawn(ask_window(conn.clone(), Some("settings"), token));
+                    continue;
+                }
+                tray::Asked::AskScreen(token) => {
+                    tokio::spawn(ask_window(conn.clone(), Some("ask"), token));
                     continue;
                 }
                 tray::Asked::Autostart(on) => {
@@ -10895,6 +10973,19 @@ async fn resolve(
     ty: &str,
     domain: &str,
 ) -> zbus::Result<Result<Receiver, String>> {
+    let found = resolve_txt(sys, iface, proto, name, ty, domain).await?;
+    Ok(found.map(|(r, _)| r))
+}
+
+/// `resolve`, with the TXT record (a sender's `ask`, PROTOCOL.md 4n).
+async fn resolve_txt(
+    sys: &Connection,
+    iface: i32,
+    proto: i32,
+    name: &str,
+    ty: &str,
+    domain: &str,
+) -> zbus::Result<Result<(Receiver, HashMap<String, String>), String>> {
     let (v4, v6) = discovery::both_families(
         resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET),
         resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET6),
@@ -10954,7 +11045,7 @@ async fn resolve(
             )
         }));
     };
-    Ok(Ok(Receiver {
+    let r = Receiver {
         name: t.get("name").cloned().unwrap_or_else(|| service.clone()),
         model: t.get("model").cloned().unwrap_or_default(),
         id,
@@ -10965,7 +11056,8 @@ async fn resolve(
         port,
         tls_port: t.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
         service,
-    }))
+    };
+    Ok(Ok((r, t)))
 }
 
 /// ResolveService for one address family (`aproto`).

@@ -119,6 +119,11 @@ pub trait Luch {
     fn set_input_choice(&self, id: &str, choice: &str) -> zbus::Result<()>;
     fn sleep(&self, id: &str) -> zbus::Result<()>;
     fn wake(&self, id: &str) -> zbus::Result<String>;
+    fn screen_sources(&self) -> zbus::Result<String>;
+    fn request_screen(&self, id: &str) -> zbus::Result<()>;
+    fn cancel_screen_request(&self, id: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn screen_request_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     fn learn_wake(&self, id: &str, seconds: u32) -> zbus::Result<String>;
     fn forget(&self, id: &str) -> zbus::Result<()>;
     fn get_volume(&self, id: &str) -> zbus::Result<String>;

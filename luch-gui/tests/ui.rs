@@ -1766,3 +1766,34 @@ fn every_camera_state_draws_in_every_language() {
         }
     }
 }
+
+#[test]
+fn another_devices_screen_is_asked_for_from_its_page() {
+    for (language, _) in LANGUAGES {
+        let texts = Texts::new(language);
+        let mut h = window(model(), language);
+        press(&mut h, &texts.t("ask-entry"));
+        assert!(h.state().sent.contains(&Command::LoadSources));
+        let found = r#"[{"id":"p","name":"Phone","paired":true},
+            {"id":"n","name":"New laptop","paired":false,"hint":"Show something first"}]"#;
+        let m = &mut h.state_mut().model;
+        m.apply(Event::ScreenSources(Ok(found.into())), Instant::now());
+        h.run_steps(3);
+        // One not paired is told about, not offered.
+        h.get_by_label("Show something first");
+        assert!(h
+            .query_by_role_and_label(Role::Button, "New laptop")
+            .is_none());
+        press(&mut h, "Phone");
+        assert!(h.state().sent.contains(&Command::AskScreen("p".into())));
+        let asking = r#"{"state":"asking","text":"Waiting for the answer on Phone"}"#;
+        let m = &mut h.state_mut().model;
+        m.apply(Event::AskChanged("p".into(), asking.into()), Instant::now());
+        h.run_steps(3);
+        h.get_by_label("Waiting for the answer on Phone");
+        press(&mut h, &texts.t("cancel"));
+        assert!(h.state().sent.contains(&Command::CancelAsk("p".into())));
+        press(&mut h, &texts.t("back"));
+        assert!(!h.state().view.ask);
+    }
+}

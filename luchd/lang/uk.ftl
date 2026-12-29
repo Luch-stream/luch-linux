@@ -9,6 +9,7 @@ tray-stop-all = Зупинити все
 tray-open = Відкрити Luch
 tray-show-here = Показати екран на
 tray-no-tvs = Телевізорів поки не знайдено
+tray-ask = Запросити екран…
 tray-settings = Налаштування
 tray-autostart = Запускати при вході в систему
 tray-quit = Вимкнути Luch
@@ -67,3 +68,26 @@ car-status-unnamed = Комп'ютер під'єднано до машини
 car-status = Комп'ютер під'єднано: { $car }
 car-hint = Торкніться, щоб показати екран комп'ютера
 car-hint-moving = Під час руху екран не показується
+
+## Екран іншого пристрою, комп’ютера або телефона, на цьому комп’ютері
+
+ask-pair-first = Спочатку один раз покажіть щось із того пристрою тут
+ask-connecting = Запитую { $name }…
+ask-waiting = Чекаю відповіді на { $name }
+ask-starting = { $name } починає показ
+ask-started = { $name } показує екран тут
+ask-not-started = { $name }: показ не почався
+ask-failed = { $name } не відповідає
+ask-no-receiver = Приймання на цьому комп’ютері не запустилося
+ask-cancelled = { $name }: запит скасовано
+ask-denied = { $name }: відмовлено
+ask-denied-retry = { $name }: відмовлено. Знову можна через { $wait }
+ask-never = { $name }: у налаштуваннях заборонено показувати екран тут
+ask-not-paired = { $name } не знає цей комп’ютер: спочатку один раз покажіть щось із нього тут
+ask-busy = { $name } зайнятий іншим запитом
+ask-busy-retry = { $name } поки не приймає запити. Знову можна через { $wait }
+ask-timeout = На { $name } ніхто не відповів
+ask-dismissed = На { $name } закрили запитання
+ask-unavailable = { $name } зараз не може показати екран
+ask-seconds = { $n } с
+ask-minutes = { $n } хв

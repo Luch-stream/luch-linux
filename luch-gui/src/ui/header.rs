@@ -34,6 +34,17 @@ impl Draw<'_> {
                 );
                 return;
             }
+            if self.view.ask && !self.view.settings {
+                if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
+                    self.view.ask = false;
+                }
+                ui.label(
+                    RichText::new(self.texts.t("ask-entry"))
+                        .family(bold())
+                        .size(18.0),
+                );
+                return;
+            }
             if self.view.settings {
                 if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
                     self.view.settings = false;

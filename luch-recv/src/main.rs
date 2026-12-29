@@ -2,7 +2,7 @@
 //! phone, another computer) and shows it in a window of its own; a compositor can float that window (title
 //! `luch-recv`).
 
-use luch_recv::{desktop, gate, player, Options};
+use luch_recv::{bus, desktop, gate, player, Options};
 use std::{net::Ipv4Addr, sync::Arc};
 
 // println! that ends quietly on a closed stdout (`luch-recv paired | head -1`).
@@ -158,7 +158,13 @@ fn main() {
     rt.block_on(async move {
         let prompt: Arc<dyn desktop::Prompt> = Arc::new(desktop::Desktop::connect().await);
         match luch_recv::start(opts, prompt).await {
-            Ok(r) => r.wait().await,
+            Ok(r) => {
+                // Without a session bus it receives all the same.
+                let _bus = bus::serve(r.receiver.clone())
+                    .await
+                    .map_err(|e| eprintln!("[luch-recv] no {}: {e}", bus::NAME));
+                r.wait().await
+            }
             Err(e) => {
                 eprintln!("[luch-recv] cannot listen: {e}");
                 luch_proto::crash::error("startup", &format!("cannot listen: {e}"));

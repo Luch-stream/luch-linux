@@ -1,4 +1,5 @@
-//! A TV asking for this computer's screen (PROTOCOL.md 4n, in luch-android): the ask port, announced as `ask=<port>`
+//! A TV asking for this computer's screen (PROTOCOL.md 4n, in luch-android), or a phone or a computer that receives:
+//! "the TV" is whichever asks (this computer asking is asker.rs). The ask port is announced as `ask=<port>`
 //! in this sender's `_luchsrc._tcp` TXT. A TV connects over TLS with the certificate it paired with, says
 //! `screen_request`, and is answered by `luch_proto::screen_ask` from its pin, the person's setting for it and the
 //! limits; a question goes to the person through the [`Host`] (a notification, luchctl), and a yes starts the usual
@@ -113,7 +114,7 @@ pub fn clean_name(name: &str) -> String {
         .collect();
     let one = one.trim().to_string();
     if one.is_empty() {
-        "A TV".into()
+        "A device".into()
     } else {
         one
     }
@@ -802,7 +803,7 @@ mod tests {
     fn a_tvs_name_is_one_short_line() {
         assert_eq!(clean_name("Living\nroom\u{7}TV"), "Living room TV");
         assert_eq!(clean_name(&"x".repeat(5000)).chars().count(), 200);
-        assert_eq!(clean_name(" \t "), "A TV");
+        assert_eq!(clean_name(" \t "), "A device");
     }
 
     #[tokio::test]
@@ -812,6 +813,88 @@ mod tests {
             let mut rd = request(&r, TV).await;
             assert_eq!(answer(&mut rd).await["reason"], "not_paired");
         }
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    // ---------- both ends: this computer's asker (asker.rs) against this answerer ----------
+
+    use crate::asker::{self, State};
+    use tokio::sync::mpsc;
+
+    /// This computer asks `r`'s sender as its receiver, whose certificate is luch-recv's own.
+    async fn ask_as_receiver(r: &Rig, say: &mpsc::UnboundedSender<State>) -> State {
+        let recv = r.dir.join("recv");
+        luch_recv::tls::Identity::load(&recv).unwrap();
+        let me = pair::Identity::receiver(&recv).unwrap();
+        let s = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let request = ScreenRequest {
+            id: TV.into(),
+            name: "Office computer".into(),
+            app: Some(luch_proto::APP.into()),
+        };
+        luch_proto::schema::assert_valid("screen_request", &request.to_value());
+        asker::ask(s, &me, r.sender.fp, &request, say).await
+    }
+
+    fn pin_receiver(r: &Rig) {
+        let fp = luch_recv::tls::Identity::load(&r.dir.join("recv"))
+            .unwrap()
+            .fp;
+        pair::pin(&r.dir, TV, &fp, "Office computer").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_computer_asks_and_is_told_the_answer() {
+        for (person, reason) in [
+            (Person::Allow, None),
+            (Person::Deny, Some("denied")),
+            (Person::Dismissed, Some("dismissed")),
+        ] {
+            let r = rig(Some(person)).await;
+            pin_receiver(&r);
+            let (say, mut said) = mpsc::unbounded_channel();
+            let last = ask_as_receiver(&r, &say).await;
+            assert_eq!(said.try_recv(), Ok(State::Asking));
+            match (reason, last) {
+                (None, State::Yes) => {}
+                (Some(want), State::No { reason, .. }) => assert_eq!(reason, want),
+                (_, other) => panic!("{person:?}: {other:?}"),
+            }
+            let started = r.fake.started.lock().unwrap().len();
+            assert_eq!(started, usize::from(reason.is_none()));
+            fs::remove_dir_all(&r.dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_computer_the_sender_does_not_know_is_told_so_and_nobody_is_asked() {
+        let r = rig(Some(Person::Allow)).await;
+        let (say, mut said) = mpsc::unbounded_channel();
+        let last = ask_as_receiver(&r, &say).await;
+        assert!(matches!(&last, State::No { reason, .. } if reason == "not_paired"));
+        assert!(said.try_recv().is_err());
+        assert!(r.fake.asked.lock().unwrap().is_empty());
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_computer_that_cancels_takes_the_question_away() {
+        let r = rig(None).await;
+        pin_receiver(&r);
+        let (say, mut said) = mpsc::unbounded_channel();
+        tokio::select! {
+            last = ask_as_receiver(&r, &say) => panic!("{last:?}"),
+            s = said.recv() => assert_eq!(s, Some(State::Asking)),
+        }
+        // Dropped by the select: the connection closed.
+        for _ in 0..100 {
+            if r.fake.dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(r.fake.dropped.load(Ordering::SeqCst), 1);
+        assert!(r.fake.started.lock().unwrap().is_empty());
         fs::remove_dir_all(&r.dir).unwrap();
     }
 }

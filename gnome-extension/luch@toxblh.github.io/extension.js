@@ -23,6 +23,7 @@ import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairin
     from './code.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
+import * as Ask from './ask.js';
 import * as Receive from './receive.js';
 import * as Update from './update.js';
 import * as Ways from './ways.js';
@@ -58,6 +59,9 @@ const IFACE = `<node>
     <method name="CancelPair"><arg name="id" type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="Pairing"><arg name="id" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="Direct"><arg name="key" type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="ScreenSources"><arg type="s" direction="out"/></method>
+    <method name="RequestScreen"><arg name="id" type="s" direction="in"/></method>
+    <method name="CancelScreenRequest"><arg name="id" type="s" direction="in"/></method>
     <method name="DirectOff"><arg type="s" direction="out"/></method>
     <method name="DirectStatus"><arg type="s" direction="out"/></method>
     <method name="DirectOffers"><arg type="s" direction="out"/></method>
@@ -83,6 +87,7 @@ const IFACE = `<node>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
     <signal name="MirrorProgress"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
+    <signal name="ScreenRequestChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="QuietAsk"/>
     <signal name="OpenReport"><arg name="report" type="s"/><arg name="name" type="s"/></signal>
   </interface>
@@ -708,6 +713,14 @@ class LuchToggle extends QuickMenuToggle {
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._section);
+        // Another device's screen, asked for to be shown here: its own item, as the section is drawn anew all the time.
+        this._asked = null; // the last request: {id, waiting, text}
+        this._askedHere = false; // from this menu, which then tells how it ended
+        this._sources = null; // the devices to ask (ScreenSources); null while luchd looks
+        this._askItem = new PopupMenu.PopupSubMenuMenuItem(T.askScreen, true);
+        this._askItem.icon.icon_name = 'video-display-symbolic';
+        this._askItem.menu.connect('open-state-changed', (_menu, open) => open && this._lookForSources());
+        this.menu.addMenuItem(this._askItem);
 
         this.connect('clicked', () => this._onClicked());
         this._menuId = this.menu.connect('open-state-changed', (_menu, open) => {
@@ -732,6 +745,7 @@ class LuchToggle extends QuickMenuToggle {
             });
             this._directId = proxy.connectSignal('DirectChanged', (_p, _sender, [status]) => this._onDirect(status));
             this._progressId = proxy.connectSignal('MirrorProgress', (_p, _s, [id, state]) => this._onProgress(id, state));
+            this._askId = proxy.connectSignal('ScreenRequestChanged', (_p, _s, [id, state]) => this._onAsked(id, state));
             proxy.DirectStatusAsync().then(([status]) => {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
@@ -922,6 +936,65 @@ class LuchToggle extends QuickMenuToggle {
         this._proxy.PickerAsync(open).catch(() => {}); // an older luchd
     }
 
+    async _lookForSources() {
+        this._sources = null;
+        this._renderAsk();
+        let rows = [];
+        try {
+            rows = Ask.sources((await this._proxy.ScreenSourcesAsync())[0]);
+        } catch (e) {
+            logError(e, 'Luch: devices to ask');
+        }
+        if (!this._proxy)
+            return; // the extension was turned off meanwhile
+        this._sources = rows;
+        this._renderAsk();
+    }
+
+    _renderAsk() {
+        const menu = this._askItem.menu;
+        menu.removeAll();
+        const line = text => menu.addMenuItem(new PopupMenu.PopupMenuItem(text, {reactive: false}));
+        const asked = this._asked;
+        if (asked?.text)
+            line(asked.text);
+        if (asked?.waiting) {
+            menu.addAction(T.cancel, () => this._proxy.CancelScreenRequestAsync(asked.id)
+                .catch(e => tell(T.askScreen, e)));
+            return;
+        }
+        if (!this._sources) {
+            line(T.askLooking);
+            return;
+        }
+        if (this._sources.length === 0)
+            line(T.askNone);
+        for (const s of this._sources) {
+            if (s.paired)
+                menu.addAction(s.name, () => this._askFor(s.id));
+            else
+                line(`${s.name}: ${s.hint}`);
+        }
+    }
+
+    _askFor(id) {
+        this._askedHere = true;
+        this._proxy.RequestScreenAsync(id).catch(e => {
+            this._askedHere = false;
+            tell(T.askScreen, e);
+        });
+    }
+
+    _onAsked(id, json) {
+        this._asked = Ask.asked(id, json);
+        this._renderAsk();
+        if (this._asked.waiting)
+            return;
+        if (this._askedHere && this._asked.failed)
+            Main.notify(T.askScreen, this._asked.text);
+        this._askedHere = false;
+    }
+
     _discover() {
         this._checkReceive();
         if (this._proxy?.g_name_owner) {
@@ -990,6 +1063,7 @@ class LuchToggle extends QuickMenuToggle {
         const mirroring = this._mirroring;
         this.checked = mirroring.length > 0;
         this._onTrayChanged(this._trayState(mirroring));
+        this._askItem.visible = Boolean(this._proxy?.g_name_owner);
 
         this._section.removeAll();
         this._delayItem = null;
@@ -1586,6 +1660,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._directId);
         if (this._progressId)
             this._proxy.disconnectSignal(this._progressId);
+        if (this._askId)
+            this._proxy.disconnectSignal(this._askId);
         if (this._quietId)
             this._proxy.disconnectSignal(this._quietId);
         if (this._openReportId)

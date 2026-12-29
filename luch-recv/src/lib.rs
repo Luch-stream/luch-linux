@@ -1,6 +1,7 @@
 //! luch-recv: a Luch receiver for Linux. It announces itself like a TV does, takes a sender's screen and sound (a
 //! phone, another computer) and shows it in a window of its own; a compositor can float that window.
 
+pub mod bus;
 pub mod control;
 #[cfg(feature = "gst")]
 pub mod dac;
