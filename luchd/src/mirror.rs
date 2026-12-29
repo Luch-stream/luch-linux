@@ -6386,6 +6386,25 @@ fn probe_stages(p: &gst::Pipeline) {
     }
 }
 
+/// Capture to picture in ms, of which `sent` is this computer's part and the way to the TV; `rx`: the receiver's side
+/// of `Stats`. None where nobody knows: a Miracast or DLNA TV does not say how much it keeps in its own buffer (half a
+/// second to several), and this computer's 20 ms alone were shown as the whole delay.
+fn whole_delay(sent: f64, rx: &Value) -> Option<f64> {
+    match rx["way"].as_str() {
+        // A Luch receiver says how long it decodes.
+        None if rx.is_object() => Some(sent + rx["decode_ms"].as_f64().unwrap_or(0.0)),
+        None => None,
+        // The TV shows each picture this long after its capture.
+        Some("cast-stream") => rx["receiver_delay_ms"]
+            .as_f64()
+            .filter(|d| *d > 0.0)
+            .or_else(|| rx["delay_ms"].as_f64())
+            .map(|d| d.max(sent)),
+        Some("airplay-mirror") => rx["video_lead_ms"].as_f64().map(|d| sent + d),
+        Some(_) => None,
+    }
+}
+
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
@@ -7826,9 +7845,9 @@ pub async fn run(
                         let _ = c.send(Cmd::Send(sender.clone())).await;
                     }
                     // Rough glass-to-glass estimate without the display: capture+encode + one-way network + decode.
-                    let decode = rx_stats["decode_ms"].as_f64().unwrap_or(0.0);
-                    let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
-                    let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
+                    let sent = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0;
+                    let est = whole_delay(sent, &rx_stats).map(round1);
+                    let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": est, "sent_ms": round1(sent), "idr": idr.counters()});
                     // The GNOME extension draws the pointer on the virtual monitor by its connector (cursor.js).
                     all["sender"]["virtual_monitor"] = json!(virtual_monitor);
                     if let Some(g) = gs.as_mut() {
@@ -12042,6 +12061,19 @@ mod tests {
             encoder_name(false, "", AVC, Encoding::Gst("x264enc")),
             "x264enc"
         );
+    }
+
+    /// The report of 29 December: a TV half a second to 5 s behind was shown with a delay of 18-20 ms.
+    #[test]
+    fn the_whole_delay_is_said_only_where_it_is_known() {
+        assert_eq!(whole_delay(12.0, &json!({"decode_ms": 6.5})), Some(18.5));
+        assert_eq!(whole_delay(18.0, &json!({"way": "miracast"})), None);
+        assert_eq!(whole_delay(18.0, &json!({"way": "dlna-live"})), None);
+        assert_eq!(whole_delay(18.0, &Value::Null), None, "not heard yet");
+        let cast = json!({"way": "cast-stream", "delay_ms": 400, "receiver_delay_ms": 450});
+        assert_eq!(whole_delay(18.0, &cast), Some(450.0));
+        let air = json!({"way": "airplay-mirror", "video_lead_ms": 80});
+        assert_eq!(whole_delay(18.0, &air), Some(98.0));
     }
 
     /// luch-kms' options for a rung: the codec, and the CPU asked for on the last rung (H.264 in software).
