@@ -7637,6 +7637,7 @@ async fn start_live_sound(
             media: stream.clone(),
             profile: None,
             fps: mirror::FPS,
+            buffered: false,
         }),
         kbps: 0,
         audio: Some(json!({"codec": limits::PCM, "rate": 48000, "channels": 2,
@@ -7933,6 +7934,7 @@ async fn start_dlna_screen(
             media: stream.clone(),
             profile: None,
             fps: live_ts::FPS,
+            buffered: true,
         }),
         kbps: live_ts::KBPS,
         // PCM from the capture, made AAC by the stream.

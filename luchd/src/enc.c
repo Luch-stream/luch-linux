@@ -54,7 +54,7 @@ static int fail(char *err, size_t n, const char *what, int r) {
     return r;
 }
 
-LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, const char *profile, char *err, size_t errlen) {
+LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, int vbv_ms, const char *profile, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
     // Pictures in memory: the software encoders, and NVENC (h264_nvenc, hevc_nvenc, av1_nvenc), which luchd opens only
@@ -72,7 +72,7 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
         c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
         c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
         c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
-        c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps);
+        c->rc_buffer_size = (int)((int64_t)kbps * vbv_ms);
         c->color_range = AVCOL_RANGE_MPEG; BT709(c);
         AVDictionary *o = NULL;
         if (!strcmp(codec_name, "libx264")) {
@@ -117,7 +117,7 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
     c->flags2 |= AV_CODEC_FLAG2_FAST;
     c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
-    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps); // one-frame VBV: no frame overshoots the link
+    c->rc_buffer_size = (int)((int64_t)kbps * vbv_ms); // one frame's share unless the receiver buffers seconds (Picture::vbv_ms)
     c->color_range = AVCOL_RANGE_MPEG; BT709(c);
     // Fastest driver preset (target usage 7), as ALVR uses on Intel: less motion search on the EUs.
     const char *cl = getenv("LUCH_CL");

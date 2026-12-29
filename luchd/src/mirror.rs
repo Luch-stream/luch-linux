@@ -74,6 +74,8 @@ pub struct Sink {
     pub profile: Option<&'static str>,
     /// Pictures a second, as its mode says.
     pub fps: u32,
+    /// Its player buffers seconds before it plays (DLNA): a keyframe may take the room of many pictures.
+    pub buffered: bool,
 }
 
 /// How a session's pictures are made: by both of its captures, the portal's encoder and luch-kms.
@@ -89,11 +91,26 @@ struct Picture {
     steady: bool,
     /// Pictures a second: FPS, or a sink's mode's rate (a sink offering 1080p30 but 640x480 at 60 gets 30).
     fps: u32,
+    /// The receiver buffers seconds (`Sink::buffered`): see `vbv_ms`.
+    buffered: bool,
     /// The portal's path: how it encodes (luch-kms encodes by itself).
     encoding: Encoding,
     /// luch-kms's: whether the stream is HDR10, for a receiver that takes both; luch-kms then tells when the picture's
     /// own colour becomes the other. None: SDR throughout, an HDR picture tone-mapped.
     hdr: Option<bool>,
+}
+
+impl Picture {
+    /// The encoder's rate buffer (ms): one picture, so that none waits behind a large one on the link; for a receiver
+    /// that buffers seconds, half a second. Its stream has a keyframe every second, and one held to a picture's share
+    /// (33 KB at 8 Mbit/s and 30 fps) broke the whole screen into blocks each time, a still one too.
+    fn vbv_ms(&self) -> u32 {
+        if self.buffered {
+            500
+        } else {
+            (1000 / self.fps).max(1)
+        }
+    }
 }
 
 /// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
@@ -4400,7 +4417,7 @@ fn gst_encoder(e: &str, pic: Picture) -> String {
             "x264enc name=venc tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max=32767 \
              bitrate={} vbv-buf-capacity={} byte-stream=true option-string=\"repeat-headers=1:scenecut=0\"",
             pic.kbps,
-            (1000 / pic.fps).max(1)
+            pic.vbv_ms()
         ),
     };
     let profile = match pic.profile {
@@ -5342,6 +5359,7 @@ fn wire(
                             size.height,
                             pic.fps,
                             pic.kbps,
+                            pic.vbv_ms(),
                             pic.profile,
                         ) {
                             Ok(e) => *enc = Some(e),
@@ -7211,6 +7229,7 @@ pub async fn run(
                 };
 
                 let pic = Picture {
+                    buffered: t.sink.as_ref().is_some_and(|s| s.buffered),
                     codec,
                     size,
                     kbps,
@@ -8836,6 +8855,7 @@ mod tests {
             return;
         }
         let pic = Picture {
+            buffered: false,
             codec: luch_proto::session::AVC,
             size: Size {
                 width: 320,
@@ -9985,6 +10005,7 @@ mod tests {
                 },
                 false,
                 Picture {
+                    buffered: false,
                     codec: luch_proto::session::AVC,
                     size: Size::default(),
                     kbps: 1000,
@@ -10191,6 +10212,7 @@ mod tests {
                 height: 180,
             };
             let pic = Picture {
+                buffered: false,
                 codec: luch_proto::session::AVC,
                 size,
                 kbps: 2000,
@@ -10277,6 +10299,7 @@ mod tests {
                 height: 180,
             };
             let pic = Picture {
+                buffered: false,
                 codec: luch_proto::session::AVC,
                 size,
                 kbps: 2000,
@@ -11309,6 +11332,7 @@ mod tests {
             audio.clone(),
             Arc::new(IdrGate::new(IDR_COOLDOWN)),
             Picture {
+                buffered: false,
                 codec: luch_proto::session::AVC,
                 size: Size::default(),
                 kbps: kbps_for(1920, 1080),
@@ -12006,6 +12030,7 @@ mod tests {
         assert_eq!(fitted((1366, 768), (1280, 720)), (1280, 718));
         assert_eq!(fitted((0, 0), (1280, 720)), (1280, 720));
         let pic = Picture {
+            buffered: false,
             codec: luch_proto::session::AVC,
             size: Size {
                 width: 1280,
@@ -12081,6 +12106,7 @@ mod tests {
     fn luch_kms_is_asked_for_the_rungs_codec_and_way() {
         use luch_proto::session::{AV1, AVC};
         let pic = |codec, encoding| Picture {
+            buffered: false,
             codec,
             size: Size {
                 width: 1920,
@@ -12140,6 +12166,7 @@ mod tests {
     #[test]
     fn a_sinks_mode_rate_paces_both_captures() {
         let pic = |steady, fps| Picture {
+            buffered: false,
             codec: luch_proto::session::AVC,
             size: Size {
                 width: 1920,
@@ -12166,6 +12193,13 @@ mod tests {
             "{gst}"
         );
         assert!(gst.contains("vbv-buf-capacity=33 "), "{gst}");
+        // A player that buffers seconds gets keyframes with room (a DLNA TV: blocks over the screen each second).
+        let slow = Picture {
+            buffered: true,
+            ..pic(true, 30)
+        };
+        let gst = gst_encoder("x264enc", slow);
+        assert!(gst.contains("vbv-buf-capacity=500 "), "{gst}");
         assert!(!gst_encoder("x264enc", pic(false, FPS)).contains("videorate"));
         assert_eq!(keepalive_ms(true, 30), 33);
         assert_eq!(keepalive_ms(false, FPS), 2000 / FPS);
@@ -12195,6 +12229,7 @@ mod tests {
             audio,
             idr.clone(),
             Picture {
+                buffered: false,
                 codec: luch_proto::session::AVC,
                 size: Size::default(),
                 kbps: kbps_for(1920, 1080),
@@ -13216,6 +13251,7 @@ mod x11_show {
                     media: frames.clone(),
                     profile: None,
                     fps: FPS,
+                    buffered: false,
                 }),
                 kbps: 0,
                 audio: None,
