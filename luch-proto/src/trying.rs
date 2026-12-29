@@ -5,8 +5,9 @@
 /// - `fec`: parity shards with every video frame (PROTOCOL.md 4), a lost datagram is put back without a keyframe;
 /// - `burst`: no pause between the first 64 datagrams of a frame;
 /// - `idr`: a lone receiver's keyframe requests are answered every 120 ms, not every 500;
-/// - `cap`: luch-kms sends no more pictures a second than its encoder was told of, also from a 120 Hz screen.
-pub const NAMES: [&str; 4] = ["fec", "burst", "idr", "cap"];
+/// - `cap`: luch-kms sends no more pictures a second than its encoder was told of, also from a 120 Hz screen;
+/// - `tear`: luch-win's receiver shows a picture without waiting for the screen's refresh (a tear line may show).
+pub const NAMES: [&str; 5] = ["fec", "burst", "idr", "cap", "tear"];
 
 fn named(list: &str, name: &str) -> bool {
     list.split([',', ' '])
