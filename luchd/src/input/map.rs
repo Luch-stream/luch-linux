@@ -18,6 +18,9 @@ pub struct Geometry {
     /// Where the area shows inside the picture, as fractions of it: all of it, or less when it was fitted in with
     /// bars (luch-kms' "fit" of a screen of another shape).
     pub picture: Rect,
+    /// Where the portal's stream starts in the layout: at the area's own corner, or elsewhere when the stream is of
+    /// more than the area (the whole desktop, chosen in the dialog of a show whose picture is not the portal's).
+    pub stream: (f64, f64),
 }
 
 const WHOLE: Rect = Rect {
@@ -40,6 +43,7 @@ impl Geometry {
             area: r,
             layout: r,
             picture: WHOLE,
+            stream: (0.0, 0.0),
         }
     }
 
@@ -91,6 +95,7 @@ impl Geometry {
             area,
             layout: layout.unwrap_or(area),
             picture: WHOLE,
+            stream: (x, y),
         }
     }
 
@@ -100,7 +105,14 @@ impl Geometry {
             area,
             layout,
             picture: WHOLE,
+            stream: (area.x, area.y),
         }
+    }
+
+    /// The area shown is part of a portal's stream that starts at `position` of the layout.
+    pub fn in_stream(mut self, position: (i32, i32)) -> Self {
+        self.stream = (position.0 as f64, position.1 as f64);
+        self
     }
 
     /// A point of the picture as a fraction of the area, for an absolute device the compositor gave that one screen.
@@ -111,7 +123,10 @@ impl Geometry {
     /// Logical pixels inside the stream, for the portal's Notify*Absolute and NotifyTouch* calls.
     pub fn stream_point(&self, x: f64, y: f64) -> (f64, f64) {
         let (x, y) = self.inside(x, y);
-        (x * self.area.w, y * self.area.h)
+        (
+            self.area.x - self.stream.0 + x * self.area.w,
+            self.area.y - self.stream.1 + y * self.area.h,
+        )
     }
 
     /// A fraction of the whole desktop, for an absolute uinput device (compositors map those to every output).
@@ -176,6 +191,7 @@ pub fn niri_geometry(outputs: &serde_json::Value, name: &str) -> Option<Geometry
         },
         layout: bounding(&all)?,
         picture: WHOLE,
+        stream: (x as f64, y as f64),
     })
 }
 
@@ -218,6 +234,29 @@ mod tests {
         )
         .fitted((1920, 1080), (1920, 1200));
         near(m.layout_fraction(bar, 0.0), (0.5, 0.0));
+    }
+
+    /// The report of 29 December: one of two monitors is shown, and the RemoteDesktop session for its control was given
+    /// the whole desktop in the dialog. The picture's right edge is the shown monitor's, not the desktop's.
+    #[test]
+    fn a_stream_of_the_whole_desktop_still_points_into_the_shown_monitor() {
+        let rect = |x, w| Rect {
+            x,
+            y: 0.0,
+            w,
+            h: 1080.0,
+        };
+        let shown = |x| Geometry::of_monitor(rect(x, 1920.0), rect(0.0, 3840.0));
+        let left = shown(0.0).in_stream((0, 0));
+        assert_eq!(left.stream_point(1.0, 0.5), (1920.0, 540.0));
+        let right = shown(1920.0).in_stream((0, 0));
+        assert_eq!(right.stream_point(0.0, 0.0), (1920.0, 0.0));
+        assert_eq!(right.stream_point(1.0, 1.0), (3840.0, 1080.0));
+        // Its own stream: the stream's own points.
+        assert_eq!(
+            shown(1920.0).in_stream((1920, 0)).stream_point(0.5, 0.5),
+            (960.0, 540.0)
+        );
     }
 
     #[test]

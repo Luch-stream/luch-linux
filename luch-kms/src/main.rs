@@ -70,6 +70,10 @@ fn options(line: &str) -> Option<Vec<String>> {
             // H.264 on the CPU at once: luchd's last rung, after the GPU's encoders refused.
             "--encode" => ["va", "cpu"].contains(&v),
             "--colour" => ["sdr", "pq"].contains(&v),
+            // A connector's name (HDMI-A-1, eDP-1).
+            "--screen" => {
+                v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
             // A client's line only (`--serve`): the talk it speaks, answered before the stream (hello()).
             "--hello" => v.parse::<u32>().is_ok(),
@@ -262,13 +266,15 @@ const USAGE: &str = "\
 luch-kms: the screen straight from KMS, encoded on the GPU or CPU, for luchd (it starts it; nothing to run by hand)
 
 usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--encode va|cpu]
-                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--colour sdr|pq] [--bench]
+                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--colour sdr|pq] [--screen NAME] [--bench]
                                     packets on stdout, `k` on stdin for a key frame, EOF quits;
                                     --bench: no packets, timing on stderr;
                                     an encoder that refuses exits with status 3,
                                     its last words starting \"encoder refused: \";
                                     --colour: the receiver takes HDR10 too, and luch-kms exits with status 4 when
-                                    the picture's own colour is the other (\"the colour is now pq\")
+                                    the picture's own colour is the other (\"the colour is now pq\");
+                                    --screen: the monitor to show (HDMI-A-1, or HDMI-1 as GNOME says it), else
+                                    the biggest
        luch-kms --serve SOCKET [--uid N]
                                     the same for a sandboxed luchd, one client a connection (as root)
        luch-kms --version | --help";
@@ -418,6 +424,7 @@ mod tests {
             Run::Grab
         );
         assert_eq!(run(&["--bench", "--size", "1280x720"]), Run::Grab);
+        assert_eq!(run(&["--screen", "HDMI-A-1"]), Run::Grab);
         assert_eq!(
             run(&["--version"]),
             Run::Print(format!("luch-kms {}", env!("CARGO_PKG_VERSION")))
@@ -435,6 +442,7 @@ mod tests {
             &["--verbose"][..],
             &["--size"],
             &["--codec", "vp9"],
+            &["--screen", "../HDMI"],
             &["--size", "1920x1080", "--version"],
             &["--serve"],
             &["--serve", "/run/luch/kms", "--uid", "me"],

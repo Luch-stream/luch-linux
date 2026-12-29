@@ -2,6 +2,7 @@
 //! person's permission, injection through the RemoteDesktop portal or uinput.
 
 pub mod ask;
+mod gnome;
 pub mod inject;
 mod kwin;
 pub mod map;

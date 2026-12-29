@@ -600,8 +600,8 @@ fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
         events
             .into_iter()
             .flat_map(|e| match e {
-                Event::Pen(p) => pen_step(&mut last, Some(p), &geo),
-                Event::PenOut => pen_step(&mut last, None, &geo),
+                Event::Pen(p) => pen_step(&mut last, Some(p), Some(geo.layout_fraction(p.x, p.y))),
+                Event::PenOut => pen_step(&mut last, None, None),
                 other => panic!("only the pen: {other:?}"),
             })
             .collect()

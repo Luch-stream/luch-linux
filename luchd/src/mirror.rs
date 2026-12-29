@@ -2866,8 +2866,16 @@ fn test_node(node: u32) -> bool {
 }
 
 /// Where the input of the fast mode's RemoteDesktop session lands in a picture of `size`: luch-kms fits the screen
-/// into the picture at its shape, and its bars are no part of it.
-fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map::Geometry {
+/// into the picture at its shape, and its bars are no part of it. The session's stream is what the person chose in its
+/// dialog, the whole desktop perhaps: with the monitor shown known, points are that monitor's wherever the stream starts.
+fn portal_geo(
+    r: &crate::input::portal::Remote,
+    size: Size,
+    shown: Option<&crate::display::Shown>,
+) -> crate::input::map::Geometry {
+    if let (Some(m), Some(at)) = (shown, r.position) {
+        return of_shown(m, size).in_stream(at);
+    }
     let geo = crate::input::map::Geometry::from_stream(
         r.position,
         r.size,
@@ -2878,6 +2886,25 @@ fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map
         Some((w, h)) => geo.fitted((size.width, size.height), (w as u32, h as u32)),
         None => geo,
     }
+}
+
+/// Where a picture of `size` that luch-kms made of the monitor `m` lies.
+fn of_shown(m: &crate::display::Shown, size: Size) -> crate::input::map::Geometry {
+    crate::input::map::Geometry::of_monitor(m.screen.area, m.layout).fitted(
+        (size.width, size.height),
+        (m.screen.px.width, m.screen.px.height),
+    )
+}
+
+/// Whether the stream of a RemoteDesktop session has the monitor shown in it: the portal takes no point outside.
+fn covers(r: &crate::input::portal::Remote, m: &crate::display::Shown) -> bool {
+    let (Some((x, y)), Some((w, h))) = (r.position, r.size) else {
+        return true;
+    };
+    let a = m.screen.area;
+    let (x, y, w, h) = (x as f64, y as f64, w as f64, h as f64);
+    // The desktops round a scaled monitor's size each their own way.
+    a.x >= x - 2.0 && a.y >= y - 2.0 && a.x + a.w <= x + w + 2.0 && a.y + a.h <= y + h + 2.0
 }
 
 /// The receiver asked for control and nothing can inject here: the person is told why (a notification, and the log).
@@ -2905,7 +2932,22 @@ async fn with_input_portal(a: crate::input::Answer) -> (crate::input::Answer, Op
         Err(_) => return (crate::input::Answer::No, None),
     };
     let never = tokio::sync::Notify::new();
-    match crate::input::portal::open(SourceType::MONITOR, &dir, &never).await {
+    let shown = crate::display::biggest_monitor().await;
+    let mut opened = crate::input::portal::open(SourceType::MONITOR, &dir, &never).await;
+    // Another monitor than the one shown was chosen (or kept from an earlier choice): its points would land there.
+    // Asked once more, without the kept choice.
+    if let (Ok((r, _)), Some(m)) = (&opened, &shown) {
+        if !covers(r, m) {
+            eprintln!(
+                "[luchd] input: the control was given for another monitor than the one shown ({}): asking again",
+                m.screen.name
+            );
+            let _ = r.session.close().await;
+            crate::input::portal::forget(SourceType::MONITOR, &dir);
+            opened = crate::input::portal::open(SourceType::MONITOR, &dir, &never).await;
+        }
+    }
+    match opened {
         Ok((r, fd)) => (a, Some((Arc::new(r), fd))),
         Err(e) => {
             eprintln!("[luchd] input: no RemoteDesktop session for the fast mode: {e}");
@@ -3048,7 +3090,7 @@ fn remote_falls_back(e: &str) -> bool {
 }
 
 /// Whether the session is Plasma's (XDG_CURRENT_DESKTOP carries it, inside a Flatpak too).
-fn on_kde() -> bool {
+pub(crate) fn on_kde() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP")
         .is_ok_and(|d| d.split(':').any(|x| x.eq_ignore_ascii_case("KDE")))
 }
@@ -5931,14 +5973,14 @@ fn kms_older_file(exe: &std::path::Path) -> String {
 
 /// Whether luch-kms (`exe`) takes `--colour` (0.8.2 and later), by its own help. One that cannot be asked is started
 /// as it is: what is wrong with it is said then.
-fn kms_takes_colour(exe: &std::path::Path) -> bool {
+fn kms_takes(exe: &std::path::Path, option: &str) -> bool {
     std::process::Command::new(exe)
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .output()
         .map_or(true, |o| {
             let help = [o.stdout, o.stderr].concat();
-            help.is_empty() || String::from_utf8_lossy(&help).contains("--colour")
+            help.is_empty() || String::from_utf8_lossy(&help).contains(option)
         })
 }
 
@@ -6059,6 +6101,8 @@ fn spawn_kms(
 ) -> Result<Grabber, String> {
     use std::io::Write;
     let opts = kms_options(&pic);
+    // Of several monitors the one luchd took for this show: its size and the control's points are of that one.
+    let screen = crate::display::kms_screen();
     let codec = pic.codec;
     let connect = || kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok());
     let (kind, out, to): KmsIo = match connect() {
@@ -6068,7 +6112,15 @@ fn spawn_kms(
                     .map_err(|e| format!("luch-kms socket: {e}"))?;
                 kms_hello(s)
             };
-            let mut answer = ask(&mut s, &opts);
+            let screen = screen.map(|n| format!(" --screen {n}")).unwrap_or_default();
+            let mut answer = ask(&mut s, &format!("{opts}{screen}"));
+            if answer.is_err() && !screen.is_empty() {
+                // A helper from before the choice of a monitor: the biggest, as it always took.
+                if let Some(again) = connect() {
+                    s = again;
+                    answer = ask(&mut s, &opts);
+                }
+            }
             if let (Err(e), Some(false)) = (&answer, pic.hdr) {
                 // A helper from before HDR refuses the option: SDR as it always sent.
                 eprintln!("[luchd] fast mode without HDR: {e}");
@@ -6098,7 +6150,7 @@ fn spawn_kms(
             // One left from before an update (a file of its own in PATH, an unfinished install) does not
             // know the option: SDR as it always sent, as over the socket (LUCH-DF).
             let opts = match pic.hdr {
-                Some(hdr) if !kms_takes_colour(&exe) => {
+                Some(hdr) if !kms_takes(&exe, "--colour") => {
                     eprintln!("[luchd] fast mode without HDR: {}", kms_older_file(&exe));
                     if hdr {
                         return Err(kms_older_file(&exe));
@@ -6107,7 +6159,10 @@ fn spawn_kms(
                 }
                 _ => opts,
             };
-            let args: Vec<&str> = opts.split(' ').collect();
+            let mut args: Vec<&str> = opts.split(' ').collect();
+            if let Some(name) = screen.as_deref().filter(|_| kms_takes(&exe, "--screen")) {
+                args.extend(["--screen", name]);
+            }
             kms_child(&exe, &args)?
         }
     };
@@ -7374,10 +7429,12 @@ pub async fn run(
         let clock: Arc<std::sync::OnceLock<crate::sync::Now>> = Arc::default();
         let input_dest = video.first().filter(|d| d.member == t.id);
         let input_sock = input_dest.as_ref().map(|d| &d.sock);
+        let mut shown: Option<crate::display::Shown> = None;
         let mut input = match (&t.input, input_sock) {
             (Some(_), Some(sock)) if wants_input && crate::input::mode() != "off" => {
                 use crate::input::{inject::Injector, map::Geometry};
                 let remote = portal.0.as_ref().and_then(Capture::remote);
+                let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
                 // The X server's own input (XTest) for its picture, and for the fast mode's on an X11 desktop,
                 // whose portal (if any) has no RemoteDesktop: where the shown area is, and its size.
                 let x11_input =
@@ -7412,6 +7469,14 @@ pub async fn run(
                     }
                     None => None,
                 };
+                // The monitor shown: what an absolute uinput device is given, and what the points are fractions of.
+                shown = if t.kms {
+                    crate::display::biggest_monitor().await
+                } else if let Some(r) = remote.as_ref().filter(|_| uinput) {
+                    crate::display::monitor_at(r.position, r.size).await
+                } else {
+                    None
+                };
                 let geo = match (&remote, &nv) {
                     // XTest takes fractions of the shown area; the picture may have bars around it.
                     (None, _) if xtest.is_some() => {
@@ -7419,22 +7484,23 @@ pub async fn run(
                         Geometry::alone(w as f64, h as f64)
                             .fitted((size.width, size.height), (w, h))
                     }
-                    (Some(r), _) => {
-                        Geometry::from_stream(r.position, r.size, (size.width, size.height), None)
-                    }
+                    (Some(r), _) => Geometry::from_stream(
+                        r.position,
+                        r.size,
+                        (size.width, size.height),
+                        shown.as_ref().map(|m| m.layout),
+                    ),
                     (None, Some(n)) => niri_outputs()
                         .await
                         .and_then(|v| crate::input::map::niri_geometry(&v, &n._output.0))
                         .unwrap_or_else(|| Geometry::alone(size.width as f64, size.height as f64)),
                     // The fast mode: luch-kms takes the biggest monitor and fits it in the picture at its own shape.
-                    (None, None) if t.kms => match crate::display::biggest_monitor().await {
-                        Some((px, area, layout)) => Geometry::of_monitor(area, layout)
-                            .fitted((size.width, size.height), (px.width, px.height)),
+                    (None, None) if t.kms => match &shown {
+                        Some(m) => of_shown(m, size),
                         None => Geometry::alone(size.width as f64, size.height as f64),
                     },
                     (None, None) => Geometry::alone(size.width as f64, size.height as f64),
                 };
-                let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
                 // Sealed input when the receiver can seal it and the session's media is sealed (PROTOCOL.md 4i).
                 let seal = t
                     .input
@@ -7459,11 +7525,12 @@ pub async fn run(
                     .flatten();
                 let mut injector = Injector::new(remote, uinput, geo);
                 injector.set_xtest(xtest);
-                if t.kms && uinput {
-                    // KDE: the touch screen made for this show belongs to the screen that is shown.
-                    if let Some(m) = crate::display::kde_biggest().await {
-                        injector.on_output(m.name, m.turns);
-                    }
+                // GNOME needs it only where there are several monitors: its setting stays after the show.
+                if let Some(m) = shown
+                    .clone()
+                    .filter(|m| uinput && (m.screen.edid.is_none() || m.layout != m.screen.area))
+                {
+                    injector.on_screen(m);
                 }
                 let going_on = carried.filter(|_| same_start);
                 match crate::input::Input::start_with(
@@ -7498,7 +7565,7 @@ pub async fn run(
                 .as_ref()
                 .filter(|_| i.needs_portal() && c.answered.is_some())
             {
-                i.attach(p.0.clone(), portal_geo(&p.0, size));
+                i.attach(p.0.clone(), portal_geo(&p.0, size, shown.as_ref()));
             }
             if let Some(m) = i.take_over(c, !same_start) {
                 let _ = cmd.send(Cmd::Send(m)).await;
@@ -7947,7 +8014,7 @@ pub async fn run(
                         // The fast mode's RemoteDesktop session for this answer: what it gives, if it opened.
                         let devices = opened.as_ref().map(|p| p.0.devices);
                         if let Some(p) = opened {
-                            i.attach(p.0.clone(), portal_geo(&p.0, size));
+                            i.attach(p.0.clone(), portal_geo(&p.0, size, shown.as_ref()));
                             // One RemoteDesktop session at a time: one opened before this answer is closed.
                             if let Some((old, _fd)) = input_portal.replace(p) {
                                 let _ = old.session.close().await;

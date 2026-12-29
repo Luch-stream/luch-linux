@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
 };
@@ -17,29 +17,38 @@ use super::map::Geometry;
 use super::portal::Remote;
 use super::state::{Event, Pen, BTN_LEFT};
 use super::uinput::{self, Device, Ev, EV_KEY, EV_REL};
+use crate::display::Shown;
 
 /// The touch slot a stylus takes where it can only be a touch.
 const PEN_SLOT: u32 = 15;
 
-/// KDE: the output that is shown, which the uinput touch screen is given.
-struct Screen {
-    name: String,
-    turns: u8,
-    asked: bool,
-    /// Whether KWin took it: until then, and where it will not, points are fractions of the whole desktop.
-    given: Arc<AtomicBool>,
+/// The screen that is shown, which the uinput touch screen and stylus are given: a desktop gives an absolute device
+/// it does not know to one screen of its own choosing (the laptop's panel, the screen in use), not to all of them.
+struct Home {
+    shown: Shown,
+    touch: Arc<AtomicU8>,
+    pen: Arc<AtomicU8>,
 }
+
+/// `Home`'s devices: nobody asked yet, asked, the desktop took it (its points are fractions of that screen), or would
+/// not (they are fractions of the whole desktop, as without a `Home`).
+const UNASKED: u8 = 0;
+const ASKED: u8 = 1;
+const GIVEN: u8 = 2;
+const REFUSED: u8 = 3;
 
 pub struct Injector {
     portal: Option<Arc<Remote>>,
     uinput: bool,
     geo: Geometry,
-    /// KDE: the output that is shown, which the uinput touch screen is given.
-    touch_output: Option<Screen>,
+    home: Option<Home>,
     kbd_mouse: Option<Device>,
     touch: Option<Device>,
     pen: Option<Device>,
     pads: BTreeMap<u8, Device>,
+    /// KDE's portal (Plasma 6.6 and before) takes a touch's point for one of the whole desktop, whatever stream it
+    /// names; its pointer goes by the stream.
+    touch_by_layout: bool,
     /// uinput touch slots down now, with their tracking ids.
     slots: BTreeMap<u32, i32>,
     next_tracking: i32,
@@ -48,9 +57,10 @@ pub struct Injector {
     pointer_finger: Option<u32>,
     /// Whether the stylus is down as a touch (no pen device).
     pen_as_touch: bool,
-    /// The portal stopped answering (a call took over `PORTAL_CALL`): uinput only from then on, so that one stuck
-    /// call never holds every later event (and the watchdog) back.
-    portal_stuck: bool,
+    /// The portal did not answer (a call took over `PORTAL_CALL`): uinput from then on, so that one stuck call never
+    /// holds every later event (and the watchdog) back. Without uinput nothing else moves this computer: the portal
+    /// is tried again after `PORTAL_REST`.
+    portal_stuck: Option<std::time::Instant>,
     /// `PORTAL_CALL`, or a test's own.
     portal_call: std::time::Duration,
     /// The X server's XTest, for the X11 path's picture (and the fast mode's on X11): pointer, buttons, wheel and
@@ -66,13 +76,18 @@ const PORTAL_CALL: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(500)
 };
 
+/// How long a portal that did not answer is left alone where nothing else injects: a busy computer's answers again, and
+/// one slow call must not end the control of a whole show.
+const PORTAL_REST: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Injector {
     pub fn new(portal: Option<Arc<Remote>>, uinput: bool, geo: Geometry) -> Self {
         Injector {
             portal,
             uinput,
             geo,
-            touch_output: None,
+            home: None,
+            touch_by_layout: crate::mirror::on_kde(),
             kbd_mouse: None,
             touch: None,
             pen: None,
@@ -82,7 +97,7 @@ impl Injector {
             last_pen: None,
             pointer_finger: None,
             pen_as_touch: false,
-            portal_stuck: false,
+            portal_stuck: None,
             portal_call: PORTAL_CALL,
             xtest: None,
         }
@@ -114,7 +129,17 @@ impl Injector {
     }
 
     fn has(&self, d: DeviceType) -> bool {
-        !self.portal_stuck && self.portal.as_ref().is_some_and(|p| p.devices.contains(d))
+        let stuck = self
+            .portal_stuck
+            .is_some_and(|since| self.uinput || since.elapsed() < PORTAL_REST);
+        let astray = d == DeviceType::TOUCHSCREEN
+            && self.touch_by_layout
+            && self.geo.stream != (0.0, 0.0)
+            && self
+                .portal
+                .as_ref()
+                .is_some_and(|p| p.devices.contains(DeviceType::POINTER));
+        !stuck && !astray && self.portal.as_ref().is_some_and(|p| p.devices.contains(d))
     }
 
     /// What the grant's `accept` lists (PROTOCOL.md 4i).
@@ -142,44 +167,80 @@ impl Injector {
         &self.geo
     }
 
-    /// Has KWin give the uinput touch screen the output `name`: its points are then fractions of that screen.
-    pub fn on_output(&mut self, name: String, turns: u8) {
-        self.touch_output = Some(Screen {
-            name,
-            turns,
-            asked: false,
-            given: Arc::default(),
+    /// Has the desktop give the uinput touch screen and stylus the screen that is shown: their points are then
+    /// fractions of that screen.
+    pub fn on_screen(&mut self, shown: Shown) {
+        self.home = Some(Home {
+            shown,
+            touch: Arc::default(),
+            pen: Arc::default(),
         });
     }
 
-    /// At the grant: the touch screen is made, and KWin told its output, before the first finger, which would
-    /// otherwise land on another one. Once; KWin remembers it for the next time.
+    /// At the grant: the touch screen is given its screen before the first finger, which would otherwise land on
+    /// another one. Once; the desktop remembers it for the next time. The stylus is with its first report (`pen`).
     pub fn prepare(&mut self) {
-        let waiting = self.touch_output.as_ref().is_some_and(|s| !s.asked);
-        if !waiting || !self.uinput || self.has(DeviceType::POINTER) {
-            return;
+        if self.uinput && !self.has(DeviceType::POINTER) {
+            self.settle(false);
         }
-        let made = Self::device(&mut self.touch, uinput::touchscreen).is_some();
-        let Some(screen) = &mut self.touch_output else {
-            return;
+    }
+
+    /// Asks the desktop to give the stylus (`pen`) or the touch screen its screen, once, and makes the device; what it
+    /// said so far.
+    fn settle(&mut self, pen: bool) -> u8 {
+        let Some(home) = &self.home else {
+            return REFUSED;
         };
-        screen.asked = true;
-        if !made {
-            return;
+        let state = Arc::clone(if pen { &home.pen } else { &home.touch });
+        let now = state.load(Ordering::Relaxed);
+        if now != UNASKED {
+            return now;
         }
-        let (name, given) = (screen.name.clone(), screen.given.clone());
+        state.store(ASKED, Ordering::Relaxed);
+        let shown = home.shown.clone();
+        let (slot, spec, group) = if pen {
+            (&mut self.pen, uinput::pen as fn() -> uinput::Spec, "tablet")
+        } else {
+            (&mut self.touch, uinput::touchscreen as _, "touchscreen")
+        };
+        if Self::device(slot, spec).is_none() {
+            return ASKED;
+        }
         tokio::spawn(async move {
-            let giving = async {
-                let conn = zbus::Connection::session().await?;
-                super::kwin::give(&conn, uinput::touchscreen().name, &name).await
-            };
-            match giving.await {
-                Ok(()) => given.store(true, Ordering::Relaxed),
-                Err(e) => {
-                    eprintln!("[luchd] input: the touch screen has no screen of its own: {e}")
+            let given = if shown.screen.edid.is_some() {
+                tokio::task::spawn_blocking(move || super::gnome::give(group, &spec(), &shown))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            } else {
+                async {
+                    let conn = zbus::Connection::session().await?;
+                    super::kwin::give(&conn, spec().name, &shown.screen.name).await
                 }
+                .await
+                .map_err(|e: zbus::Error| e.to_string())
+            };
+            if let Err(e) = &given {
+                eprintln!(
+                    "[luchd] input: {} has no screen of its own: {e}",
+                    spec().name
+                );
             }
+            state.store(
+                if given.is_ok() { GIVEN } else { REFUSED },
+                Ordering::Relaxed,
+            );
         });
+        ASKED
+    }
+
+    /// Where a point of the picture is for a uinput device that was `settle`d so.
+    fn absolute(&self, settled: u8, (x, y): (f64, f64)) -> (f64, f64) {
+        match &self.home {
+            Some(h) if settled == GIVEN => {
+                super::kwin::panel_point(h.shown.screen.turns, self.geo.area_fraction(x, y))
+            }
+            _ => self.geo.layout_fraction(x, y),
+        }
     }
 
     /// The RemoteDesktop session opened once the person allowed control (the fast mode, which needs no portal
@@ -227,10 +288,15 @@ impl Injector {
             }
             Err(_) => {
                 eprintln!(
-                    "[luchd] input: the RemoteDesktop portal did not answer in {} ms: uinput only from now on",
-                    self.portal_call.as_millis()
+                    "[luchd] input: the RemoteDesktop portal did not answer in {} ms: {}",
+                    self.portal_call.as_millis(),
+                    if self.uinput {
+                        "uinput only from now on"
+                    } else {
+                        "tried again in a moment"
+                    }
                 );
-                self.portal_stuck = true;
+                self.portal_stuck = Some(std::time::Instant::now());
                 "portal stuck".to_string()
             }
         };
@@ -465,13 +531,8 @@ impl Injector {
                 }
                 _ => -1,
             };
-            self.prepare();
-            let fraction = at.map(|(x, y)| match &self.touch_output {
-                Some(s) if s.given.load(Ordering::Relaxed) => {
-                    super::kwin::panel_point(s.turns, self.geo.area_fraction(x, y))
-                }
-                _ => self.geo.layout_fraction(x, y),
-            });
+            let settled = self.settle(false);
+            let fraction = at.map(|p| self.absolute(settled, p));
             let ev = uinput::touch_events(
                 slot % uinput::SLOTS as u32,
                 tracking,
@@ -506,7 +567,13 @@ impl Injector {
 
     async fn pen(&mut self, p: Option<Pen>) -> ashpd::Result<()> {
         if self.uinput {
-            for frame in pen_step(&mut self.last_pen, p, &self.geo) {
+            let settled = self.settle(true);
+            // Its screen comes in a moment: the reports until then would land on another one.
+            if settled == ASKED && self.home.is_some() {
+                return Ok(());
+            }
+            let at = p.map(|p| self.absolute(settled, (p.x, p.y)));
+            for frame in pen_step(&mut self.last_pen, p, at) {
                 Self::emit(&mut self.pen, uinput::pen, &frame);
             }
             return Ok(());
@@ -531,10 +598,9 @@ impl Injector {
     }
 }
 
-/// The uinput pen's reports for the stylus now (`p`, None: gone), after `last`: what one Event::Pen or PenOut writes,
+/// The uinput pen's reports for the stylus now (`p`, None: gone) at `at` of what the device spans, after `last`: what one Event::Pen or PenOut writes,
 /// each report ended by its own SYN.
-pub fn pen_step(last: &mut Option<Pen>, p: Option<Pen>, geo: &Geometry) -> Vec<Vec<Ev>> {
-    let at = p.map(|p| geo.layout_fraction(p.x, p.y));
+pub fn pen_step(last: &mut Option<Pen>, p: Option<Pen>, at: Option<(f64, f64)>) -> Vec<Vec<Ev>> {
     let ev = uinput::pen_events(last.as_ref(), p.as_ref().zip(at));
     *last = p;
     ev

@@ -150,6 +150,15 @@ impl Model {
     }
 
     pub(super) fn pairing_changed(&mut self, id: &str, step: Step) -> Vec<Command> {
+        // A TV a show is being moved to asks for its code: nothing here waits for an answer that would say so. luchd
+        // starts the show there itself once it is typed.
+        if self.pairing.is_none()
+            && !self.moving.is_empty()
+            && matches!(step, Step::Allow | Step::Code | Step::Password)
+        {
+            self.ask_pairing(id.into(), step, After::Nothing, "");
+            return Vec::new();
+        }
         let Some(pairing) = self.pairing.as_mut().filter(|p| p.id == id) else {
             return Vec::new();
         };
@@ -300,6 +309,23 @@ mod tests {
         assert_eq!(m.show("tv"), None);
         let p = m.pairing.unwrap();
         assert_eq!((p.id.as_str(), p.step), ("tv", Step::Code));
+    }
+
+    #[test]
+    fn a_tv_moved_to_asks_for_its_code_too() {
+        let mut m = Model::default();
+        assert!(m.pairing_changed("tv", Step::Code).is_empty());
+        assert_eq!(m.pairing, None, "asked by another program");
+        m.moving.insert("old".into());
+        m.pairing_changed("tv", Step::Allow);
+        m.pairing_changed("tv", Step::Code);
+        assert_eq!(m.pairing.as_ref().unwrap().step, Step::Code);
+        m.send_code("123456");
+        assert!(
+            m.code_answered("tv", Ok(())).is_empty(),
+            "luchd goes on with the move"
+        );
+        assert_eq!(m.pairing, None);
     }
 
     #[test]
