@@ -182,6 +182,10 @@ pub enum Command {
     LoadVolume(String),
     /// A word of `SetVolume`: "0".."100", "mute", "unmute".
     SetVolume(String, String),
+    /// The devices that can be asked for their screen (`ScreenSources`).
+    LoadSources,
+    AskScreen(String),
+    CancelAsk(String),
     /// Phones' cameras (`Phones` of `dev.luch.Camera1`).
     LoadCameras,
     /// Makes a phone's nodes, or makes them anew: `Enable`'s options as JSON.
@@ -276,6 +280,10 @@ pub enum Event {
     Learnt(String, Result<(), String>),
     /// A receiver's volume, `None` while it has not said.
     Volume(String, Option<Volume>),
+    /// `ScreenSources` has answered (JSON).
+    ScreenSources(Result<String, String>),
+    /// A request for this device's screen moved on (`ScreenRequestChanged`'s JSON).
+    AskChanged(String, String),
     /// Phones' cameras; `None` from a luchd without them.
     Cameras(Option<Vec<crate::camera::Phone>>),
     /// A camera call has answered (its phone), with luchd's words when it failed.

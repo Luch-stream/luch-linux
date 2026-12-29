@@ -172,6 +172,31 @@ PlasmoidItem {
         : ""
     function installUpdate() { call("InstallUpdate", [], "", reply => { if (reply.isError) { notice = why(reply); noticeTimer.restart() } readUpdate() }) }
 
+    // Another device's screen, asked for to be shown here: the question is open, the devices luchd found (null while it
+    // looks), and where the last request stands, in luchd's words.
+    property bool asking: false
+    property var sources: null
+    property var askState: null
+    readonly property bool askWaiting: askState !== null && ["connecting", "asking", "yes"].indexOf(askState.state) >= 0
+    function openAsk() {
+        asking = true
+        sources = null
+        if (!askWaiting) askState = null
+        call("ScreenSources", [], "", reply => {
+            let rows = []
+            try { rows = JSON.parse(String(reply.value)) } catch (e) {}
+            sources = rows
+            if (reply.isError) askState = { id: "", state: "failed", text: why(reply) }
+        })
+    }
+    function askFor(id) {
+        call("RequestScreen", [id], "s", reply => { if (reply.isError) askState = { id: id, state: "failed", text: why(reply) } })
+    }
+    function screenRequestChanged(id, json) {
+        try { askState = Object.assign(JSON.parse(json), { id: id }) } catch (e) { return }
+        if (askState.state === "started") asking = false
+    }
+
     // A show is already running somewhere else: ask before starting another (stop it, or show to both).
     property var pending: null
     function begin(id, what) {
@@ -408,6 +433,7 @@ PlasmoidItem {
             header.height + list.contentHeight,
             root.pending !== null ? askBox.implicitHeight : 0,
             root.pairing !== null ? pairBox.implicitHeight : 0,
+            root.asking ? sourcesBox.implicitHeight : 0,
             list.count === 0 ? header.height + emptyBox.implicitHeight : 0) + Kirigami.Units.gridUnit * 2))
         collapseMarginsHint: true
 
@@ -430,6 +456,15 @@ PlasmoidItem {
                         wrapMode: root.notice !== "" ? Text.Wrap : Text.NoWrap
                         elide: Text.ElideRight
                     }
+                }
+                // Only where luchd's signals come (Plasma 6.4): the answer is one.
+                PC3.ToolButton {
+                    visible: root.running && root.signalsLive
+                    icon.name: "video-display"
+                    display: PC3.AbstractButton.IconOnly
+                    text: i18n("Ask for the screen")
+                    PC3.ToolTip { text: parent.text }
+                    onClicked: root.openAsk()
                 }
                 // A new release luchd can put in by itself (install.sh's copy, the Flatpak): one click.
                 PC3.ToolButton {
@@ -534,6 +569,53 @@ PlasmoidItem {
                     onClicked: root.pair(codeField.text)
                 }
                 PC3.Button { Layout.fillWidth: true; flat: true; text: i18n("Cancel"); onClicked: root.cancelPairing() }
+            }
+        }
+
+        Rectangle {   // whose screen to ask for
+            anchors.fill: parent
+            visible: root.asking
+            color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.96)
+            z: 9
+            MouseArea { anchors.fill: parent }
+            ColumnLayout {
+                id: sourcesBox
+                anchors.centerIn: parent
+                width: parent.width - Kirigami.Units.gridUnit * 3
+                spacing: Kirigami.Units.largeSpacing
+                Kirigami.Heading { level: 3; text: i18n("Ask for the screen"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+                PC3.Label {
+                    visible: text !== ""
+                    Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                    text: root.askState !== null ? root.askState.text || ""
+                        : root.sources === null ? i18n("Looking for devices…")
+                        : root.sources.length === 0 ? i18n("No device to ask: open Luch on it, on this network") : ""
+                }
+                Repeater {
+                    model: root.askWaiting ? [] : root.sources || []
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        PC3.Button {
+                            Layout.fillWidth: true
+                            enabled: modelData.paired === true
+                            text: modelData.name
+                            onClicked: root.askFor(modelData.id)
+                        }
+                        PC3.Label {
+                            visible: text !== ""
+                            Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.7
+                            text: modelData.hint || ""
+                        }
+                    }
+                }
+                PC3.Button {
+                    Layout.fillWidth: true; flat: true; text: i18n("Cancel")
+                    onClicked: {
+                        if (root.askWaiting) root.call("CancelScreenRequest", [root.askState.id], "s")
+                        root.asking = false
+                    }
+                }
             }
         }
 

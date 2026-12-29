@@ -10,6 +10,7 @@ tray-stop-all = Stop all
 tray-open = Open Luch
 tray-show-here = Show this screen on
 tray-no-tvs = No TVs found yet
+tray-ask = Ask for the screen…
 tray-settings = Settings
 tray-autostart = Start at login
 tray-quit = Quit Luch
@@ -68,3 +69,26 @@ car-status-unnamed = This computer is connected to the car
 car-status = This computer is connected: { $car }
 car-hint = Tap to show this computer's screen
 car-hint-moving = The screen is not shown while driving
+
+## Asking another device, a computer or a phone, for its screen, to be shown here
+
+ask-pair-first = Show something from that device here once first
+ask-connecting = Asking { $name }…
+ask-waiting = Waiting for the answer on { $name }
+ask-starting = { $name } is starting
+ask-started = { $name } is shown here
+ask-not-started = { $name } did not start
+ask-failed = { $name } does not answer
+ask-no-receiver = Receiving on this computer did not start
+ask-cancelled = { $name } is no longer asked
+ask-denied = { $name }: refused
+ask-denied-retry = { $name }: refused. Ask again in { $wait }
+ask-never = { $name } is set to never show its screen here
+ask-not-paired = { $name } does not know this computer: show something from it here once first
+ask-busy = { $name } is busy with another request
+ask-busy-retry = { $name } takes no more requests now. Ask again in { $wait }
+ask-timeout = Nobody answered on { $name }
+ask-dismissed = The question was closed on { $name }
+ask-unavailable = { $name } cannot show its screen now
+ask-seconds = { $n } s
+ask-minutes = { $n } min

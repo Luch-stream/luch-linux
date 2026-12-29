@@ -1,6 +1,7 @@
 //! Everything the window knows, changed only by what the person does and by what luchd says. Plain data and plain
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
+mod ask;
 mod camera;
 mod cast;
 mod group;
@@ -25,6 +26,7 @@ use crate::{
     update::Update,
     web::Browser,
 };
+pub use ask::Asks;
 pub use camera::Cameras;
 pub use cast::Casting;
 pub use group::{Choice, GroupError, Refusal, Role};
@@ -124,6 +126,8 @@ pub struct Model {
     removing: HashSet<String>,
     /// The names of members that left their group by themselves while the others play on, until read.
     pub left: Vec<String>,
+    /// Other devices' screens asked for, to be shown here.
+    pub asks: Asks,
     /// Phones' cameras and their pictures.
     pub cameras: Cameras,
 }
@@ -251,6 +255,8 @@ impl Model {
                 self.moving.remove(&from);
             }
             Event::StopFailed(id, why) => self.stop_failed(&id, why),
+            Event::ScreenSources(answer) => self.sources_found(answer),
+            Event::AskChanged(id, state) => self.ask_changed(id, &state),
             Event::Cameras(phones) => self.cameras_listed(phones),
             Event::CameraDone(id, answer) => self.camera_done(&id, answer),
             Event::Preview(id, shot) => self.previewed(id, shot),

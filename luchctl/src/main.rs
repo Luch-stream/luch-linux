@@ -14,6 +14,7 @@ macro_rules! println {
     ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
 }
 
+mod ask;
 mod camera;
 mod car;
 mod choice;
@@ -88,6 +89,11 @@ trait Luch1 {
     fn web_clients(&self) -> zbus::Result<String>;
     fn forget_web(&self, id: &str) -> zbus::Result<()>;
     fn approve_web(&self, request: &str, allow: bool) -> zbus::Result<()>;
+    fn screen_sources(&self) -> zbus::Result<String>;
+    fn request_screen(&self, id: &str) -> zbus::Result<()>;
+    fn cancel_screen_request(&self, id: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn screen_request_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     fn screen_asks(&self) -> zbus::Result<String>;
     fn answer_screen_ask(&self, id: &str, answer: &str) -> zbus::Result<()>;
     fn screen_ask_setting(&self, id: &str) -> zbus::Result<String>;
@@ -179,7 +185,7 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
                 | tray [auto|on|off] | desktop [install|remove gnome-shell|plasma|phosh|nautilus|dolphin]
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
                 | asks [<r> allow|allow_always|deny | <r> setting [first|ask|never]]
-                | receive on|off|status | update [now|check|on|off] | wifi-direct
+                | ask [list | <name>] | receive on|off|status | update [now|check|on|off] | wifi-direct
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | delay [r] <ms> | delay default <ms>
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
@@ -242,6 +248,10 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
        reports auto: whether crashes and failures of luchd, luchctl and luch-recv go to the developers by themselves
        (on by default in a build with a report address): what failed, where in the code, the OS and its version, no
        logs, names or addresses
+       ask: asks another device (a computer or a phone, by its name or id) for its screen, to be shown here once its
+       person allows it; Ctrl+C withdraws the question; ask list: the devices that can be asked. This computer
+       receives for it (`receive`), started when it is off
+       asks: the same the other way round: who asks for this screen, the answer, and the setting for each device
        web: the browsers allowed to watch this screen (luchd's web receiver), and the one waiting to be allowed
        latency: photon-to-photon latency with a phone filming both screens at 240 fps (docs/latency-lab.md)
        group: several receivers in step, the first one shows the picture; role video|audio|both (first: both, others:
@@ -1484,12 +1494,14 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(e)?;
         }
-        // A TV asking for this screen (PROTOCOL.md 4n): who asks now, the answer, and the setting per TV.
+        // This computer asking another device for its screen (PROTOCOL.md 4n).
+        ["ask", rest @ ..] if rest.len() <= 1 => ask::run(&p, rest.first().copied()).await?,
+        // Another device asking for this screen (PROTOCOL.md 4n): who asks now, the answer, and the setting per TV.
         ["asks"] => {
             let all: Vec<serde_json::Value> =
                 serde_json::from_str(&p.screen_asks().await.map_err(e)?).unwrap_or_default();
             if all.is_empty() {
-                println!("(no TV is asking for this screen)");
+                println!("(nobody is asking for this screen)");
             }
             for a in &all {
                 println!(

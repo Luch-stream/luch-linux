@@ -359,6 +359,26 @@ impl FakeLuchd {
     #[zbus(signal)]
     async fn receivers_changed(e: &SignalEmitter<'_>) -> zbus::Result<()>;
 
+    fn screen_sources(&self) -> String {
+        r#"[{"id":"p","name":"Phone","paired":true}]"#.into()
+    }
+
+    async fn request_screen(&self, id: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
+        let state = r#"{"state":"asking","text":"Waiting for the answer on Phone"}"#;
+        let _ = Self::screen_request_changed(&e, id, state).await;
+    }
+
+    async fn cancel_screen_request(&self, id: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
+        let _ = Self::screen_request_changed(&e, id, r#"{"state":"cancelled"}"#).await;
+    }
+
+    #[zbus(signal)]
+    async fn screen_request_changed(
+        e: &SignalEmitter<'_>,
+        id: &str,
+        state: &str,
+    ) -> zbus::Result<()>;
+
     #[zbus(signal)]
     async fn mirror_failed(e: &SignalEmitter<'_>, id: &str, reason: &str) -> zbus::Result<()>;
 }
@@ -1149,6 +1169,31 @@ async fn a_phones_camera_is_listed_started_and_looked_at() {
         .unwrap();
     rig.until("off again", |m, _| {
         m.camera("p").is_some_and(|p| !p.showing())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_is_asked_for_its_screen_and_the_request_withdrawn() {
+    let mut rig = Rig::new().await;
+    rig.until("luchd", |m, _| m.service == Some(true)).await;
+    let look = rig.model.look_for_sources();
+    rig.send(look);
+    rig.until("the phone", |m, _| {
+        m.asks.sources.as_ref().is_some_and(|s| s[0].paired) && !m.asks.looking
+    })
+    .await;
+    rig.send(vec![Command::AskScreen("p".into())]);
+    rig.until("the question", |m, _| {
+        m.asks
+            .asked
+            .as_ref()
+            .is_some_and(|a| a.waiting && a.text == "Waiting for the answer on Phone")
+    })
+    .await;
+    rig.send(vec![Command::CancelAsk("p".into())]);
+    rig.until("withdrawn", |m, _| {
+        m.asks.asked.as_ref().is_some_and(|a| !a.waiting)
     })
     .await;
 }

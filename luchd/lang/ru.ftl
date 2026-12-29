@@ -9,6 +9,7 @@ tray-stop-all = Остановить всё
 tray-open = Открыть Луч
 tray-show-here = Показать экран на
 tray-no-tvs = Телевизоры пока не найдены
+tray-ask = Запросить экран…
 tray-settings = Настройки
 tray-autostart = Запускать при входе в систему
 tray-quit = Выйти из Луча
@@ -67,3 +68,26 @@ car-status-unnamed = Компьютер подключён к машине
 car-status = Компьютер подключён: { $car }
 car-hint = Коснитесь, чтобы показать экран компьютера
 car-hint-moving = Во время движения экран не показывается
+
+## Экран другого устройства, компьютера или телефона, на этом компьютере
+
+ask-pair-first = Сначала один раз покажите что-нибудь с того устройства здесь
+ask-connecting = Запрашиваю { $name }…
+ask-waiting = Жду ответа на { $name }
+ask-starting = { $name } начинает показ
+ask-started = { $name } показывает экран здесь
+ask-not-started = { $name }: показ не начался
+ask-failed = { $name } не отвечает
+ask-no-receiver = Приём на этом компьютере не запустился
+ask-cancelled = { $name }: запрос отменён
+ask-denied = { $name }: отказано
+ask-denied-retry = { $name }: отказано. Снова можно через { $wait }
+ask-never = { $name }: в настройках запрещено показывать экран здесь
+ask-not-paired = { $name } не знает этот компьютер: сначала один раз покажите что-нибудь с него здесь
+ask-busy = { $name } занят другим запросом
+ask-busy-retry = { $name } пока не принимает запросы. Снова можно через { $wait }
+ask-timeout = На { $name } никто не ответил
+ask-dismissed = На { $name } закрыли вопрос
+ask-unavailable = { $name } сейчас не может показать экран
+ask-seconds = { $n } с
+ask-minutes = { $n } мин

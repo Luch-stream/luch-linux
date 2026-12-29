@@ -158,6 +158,7 @@ pub async fn serve(
     let mut moves = luchd.receive_show_moved().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut open_report = luchd.receive_open_report().await?;
+    let mut asked = luchd.receive_screen_request_changed().await?;
     let mut media = luchd.receive_media_state_changed().await?;
     let mut search = luchd.receive_find_progress().await?;
     let mut direct = luchd.receive_direct_changed().await?;
@@ -251,6 +252,11 @@ pub async fn serve(
             Some(signal) = search.next() => {
                 if let Ok(a) = signal.args() {
                     events.send(Event::Search(Search::parse(a.status())));
+                }
+            }
+            Some(signal) = asked.next() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::AskChanged(a.id().to_string(), a.state().to_string()));
                 }
             }
             Some(signal) = media.next() => {
@@ -813,6 +819,12 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
                 events.send(Event::Media(id, Playback::parse(&json)));
             }
         }
+        Command::LoadSources => {
+            let answer = luchd.screen_sources().await.map_err(words);
+            events.send(Event::ScreenSources(answer));
+        }
+        Command::AskScreen(id) => told_if_refused(luchd.request_screen(&id).await, &events),
+        Command::CancelAsk(id) => told_if_refused(luchd.cancel_screen_request(&id).await, &events),
         Command::LoadCameras => cameras(&luchd, &events).await,
         Command::EnableCamera(id, options) => {
             let i = id.clone();

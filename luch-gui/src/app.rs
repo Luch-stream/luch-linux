@@ -135,6 +135,11 @@ impl App {
                     let commands = self.model.open_settings();
                     self.worker.send(commands);
                 }
+                Action::Ask => {
+                    self.view.open_ask();
+                    let commands = self.model.look_for_sources();
+                    self.worker.send(commands);
+                }
                 Action::Show => {}
             }
             let commands = start_luch(&mut self.model);

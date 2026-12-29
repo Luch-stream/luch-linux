@@ -909,9 +909,9 @@ forgetting an allowed one (it is asked about again next time).
 
 ### `ScreenAsks() → s`, `AnswerScreenAsk(s id, s answer)`, `ScreenAskSetting(s id) → s`, `SetScreenAskSetting(s id, s setting)`
 
-A paired TV may ask for this screen (PROTOCOL.md 4n, in luch-android): luchd takes its request on the ask port
+A paired device (a TV, a computer, a phone) may ask for this screen (PROTOCOL.md 4n, in luch-android): luchd takes its request on the ask port
 (47804, or any free one), announced as `ask=<port>` in this computer's `_luchsrc._tcp` TXT, over TLS with the
-certificates of the pairing. An unpaired TV is answered `not_paired` and nobody is asked. `ScreenAsks` lists the TVs
+certificates of the pairing. An unpaired one is answered `not_paired` and nobody is asked. `ScreenAsks` lists the devices
 whose question is up (`id`, `name`, `always`: Allow always is offered); `AnswerScreenAsk` answers one with `allow`,
 `allow_always` or `deny`, as the notification's buttons do. On a yes luchd mirrors to that TV as `Mirror(id, "fast")`
 does, and a notification with Stop stays while it shows. The setting per TV (JSON `{"setting", "always"}`):
@@ -919,7 +919,31 @@ does, and a notification with Stop stays while it shows. The setting per TV (JSO
 (asked every time, Allow and Deny) or `never`; another setting forgets Allow always, and so does `Forget`. Kept in
 `~/.config/luch/screen-asks.json`. `luchctl asks` does all of it.
 
+### `ScreenSources() → s`, `RequestScreen(s id)`, `CancelScreenRequest(s id)`
+
+The other way round: this computer asks another device, a computer or a phone, for its screen, to be shown here
+(PROTOCOL.md 4n). `ScreenSources` looks for the devices that take such requests (`ask=` in their `_luchsrc._tcp` TXT)
+when it is called, for two seconds or so, and answers with a JSON array of `{"id", "name", "paired", "hint"}`; this
+computer is never in it. Only a device whose screen was shown here before can be asked (`paired`); `hint` says what to
+do with another. `RequestScreen` asks one, over TLS as this computer's receiver (`luch-recv`), which is started first
+when it is off and then stays on until logout or until it is switched off. One request at a time: a new one withdraws
+the earlier. How it goes comes as `ScreenRequestChanged`; `CancelScreenRequest` withdraws it, and the question goes
+away there. `luchctl ask` does all of it. Starting the receiver needs `systemctl --user`: in a Flatpak it must run
+already.
+
+`luch-recv` itself has the name `dev.luch.Receiver1` on the session bus while it listens; `Showing() → s` at
+`/dev/luch/Receiver1` is the id of the device whose screen or media it shows, empty for none.
+
 ## Signals
+
+### `ScreenRequestChanged(s id, s state)`
+
+A request for another device's screen moved on. `state` is JSON: `state`, the device's `name`, and `text`, the state in
+words for the person, in the desktop's language. `connecting`, `asking` (its person is asked), `yes` (its mirror is on
+the way) go on; `started` (it is shown here), `not_started` (a yes, but nothing came in 20 s), `no`, `failed` (no
+connection), `no_receiver` (receiving did not start here, nobody was asked) and `cancelled` end it. A `no` has `reason`
+(`denied`, `never`, `not_paired`, `busy`, `timeout`, `dismissed`, `unavailable`) and may have `retry_s`, the seconds to
+wait before asking again; `detail` is the technical reason, for logs.
 
 ### `PairChanged(s id, s state)`
 

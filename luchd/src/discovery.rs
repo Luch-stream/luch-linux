@@ -126,15 +126,9 @@ impl Lookups {
     }
 }
 
-async fn browser(sys: &Connection) -> zbus::Result<OwnedObjectPath> {
+pub(crate) async fn browser(sys: &Connection, ty: &str) -> zbus::Result<OwnedObjectPath> {
     // mDNS over both families: on an IPv6-only network a receiver is announced over IPv6 alone.
-    let args = (
-        AVAHI_IF_UNSPEC,
-        AVAHI_PROTO_UNSPEC,
-        p::RECEIVER_TYPE,
-        "",
-        0u32,
-    );
+    let args = (AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, ty, "", 0u32);
     sys.call_method(
         Some(AVAHI),
         "/",
@@ -146,7 +140,7 @@ async fn browser(sys: &Connection) -> zbus::Result<OwnedObjectPath> {
     .body()
     .deserialize()
 }
-async fn free_browser(sys: &Connection, path: &OwnedObjectPath) {
+pub(crate) async fn free_browser(sys: &Connection, path: &OwnedObjectPath) {
     let _ = sys
         .call_method(
             Some(AVAHI),
@@ -161,7 +155,7 @@ async fn free_browser(sys: &Connection, path: &OwnedObjectPath) {
 /// Where luch-recv, this computer's own receiver, keeps its id: its config dir, and the home's when luchd runs in a
 /// sandbox whose config dir is another.
 fn own_dirs() -> Vec<std::path::PathBuf> {
-    // luch-recv's config_dir: ~/.config/luch-recv, or under $XDG_CONFIG_HOME (luch-recv is no dependency of luchd's).
+    // luch-recv's config_dir: ~/.config/luch-recv, or under $XDG_CONFIG_HOME (both are looked at).
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("XDG_CONFIG_HOME")
         .map(|c| std::path::PathBuf::from(c).join("luch-recv"))
         .into_iter()
@@ -175,6 +169,14 @@ fn own_dirs() -> Vec<std::path::PathBuf> {
         }
     }
     dirs
+}
+
+/// This computer's receiver's config dir: the one with its id, else where luch-recv makes it.
+pub(crate) fn own_dir() -> std::path::PathBuf {
+    own_dirs()
+        .into_iter()
+        .find(|d| d.join("receiver-id").exists())
+        .unwrap_or_else(luch_recv::config_dir)
 }
 
 /// Whether `id` is a receiver of one of `dirs` (read only: a computer without luch-recv keeps no file for it).
@@ -332,7 +334,7 @@ impl Worker {
         // starts once Avahi is up.
         let mut told = false;
         let primary = loop {
-            match browser(&sys).await {
+            match browser(&sys, p::RECEIVER_TYPE).await {
                 Ok(p) => break p,
                 Err(e) => {
                     if !told {
@@ -366,7 +368,7 @@ impl Worker {
                     // Enumerate PTRs again, including services whose first resolution timed out.
                     // An overlapping refresh shares the scan and all in-flight lookups.
                     if scan.is_none() {
-                        match browser(&sys).await {
+                        match browser(&sys, p::RECEIVER_TYPE).await {
                             Ok(path) => {
                                 removed_during_scan.clear();
                                 scan = Some((path, Instant::now() + HANDSHAKE_TIMEOUT));

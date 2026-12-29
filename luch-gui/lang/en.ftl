@@ -455,3 +455,10 @@ car-warning-2 = Each connection is recorded in detail on this computer: what the
 car-warning-3 = Nothing is sent by itself. "Report a problem" adds the last records, so cars that fail can be made to work.
 car-warning-4 = Never set it up while driving. While the car moves, only Luch's car screen is shown.
 car-warning-accept = I understand, turn on
+
+## Asking another device for its screen
+
+ask-entry = Ask for the Screen
+ask-about = A computer or a phone nearby shows its screen on this computer, once its person allows it.
+ask-none = No device to ask. Luch must be running on it, on the same network.
+ask-look-again = Look Again

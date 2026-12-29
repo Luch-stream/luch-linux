@@ -1,5 +1,6 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
+mod ask;
 mod camera;
 mod car;
 mod card;
@@ -76,12 +77,23 @@ pub struct View {
     /// A show of a window, or of one of several monitors, on an X11 desktop luchd records: the receiver and the
     /// source, while the person picks which one.
     pub pick_screen: Option<(String, String)>,
+    /// The page for asking another device for its screen is open.
+    pub ask: bool,
     /// The page of phones' cameras is open.
     pub camera: bool,
     /// Each camera's preview as a texture, with the number of the picture in it.
     pub camera_textures: std::collections::HashMap<String, (u64, TextureHandle)>,
     /// The phone whose zoom slider is held, and where.
     pub zoom: Option<(String, f64)>,
+}
+
+impl View {
+    pub fn open_ask(&mut self) {
+        self.ask = true;
+        self.settings = false;
+        self.group = false;
+        self.camera = false;
+    }
 }
 
 /// One frame's drawing.
@@ -167,6 +179,13 @@ impl Draw<'_> {
             }
             self.view.camera = false;
         }
+        if self.view.ask {
+            // Not known yet: the tray opened the window on this page.
+            if self.model.service != Some(false) {
+                return self.ask_page(ui);
+            }
+            self.view.ask = false;
+        }
         if self.nothing_to_list(ui) {
             // Nobody listed, but a TV that is off can still be turned on.
             if self.model.service == Some(true) {
@@ -174,6 +193,7 @@ impl Draw<'_> {
                 self.miracast(ui, &[]);
                 self.off(ui);
                 self.camera_entry(ui);
+                self.ask_entry(ui);
             }
             return;
         }
@@ -190,6 +210,7 @@ impl Draw<'_> {
         self.miracast(ui, &maybe);
         self.group_entry(ui);
         self.camera_entry(ui);
+        self.ask_entry(ui);
         self.off(ui);
         let more = self.texts.t("not-listed");
         if ui.selectable_label(self.view.find_open, more).clicked() {

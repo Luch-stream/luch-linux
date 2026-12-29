@@ -135,7 +135,12 @@ impl Receiver {
     }
 
     fn playing(&self) -> bool {
-        self.busy_elsewhere(u64::MAX).is_some()
+        self.showing().is_some()
+    }
+
+    /// The id of the sender whose session runs now.
+    pub fn showing(&self) -> Option<String> {
+        self.busy_elsewhere(u64::MAX).map(|(id, _)| id)
     }
 
     /// Ends the session on another connection, which is told `replaced`.

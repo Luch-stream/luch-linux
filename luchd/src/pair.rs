@@ -36,13 +36,24 @@ pub struct Identity {
 
 impl Identity {
     pub fn load(dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let (cert_path, key_path) = (dir.join("sender-cert.pem"), dir.join("sender-key.pem"));
+        Self::named(dir, "sender")
+    }
+
+    /// luch-recv's certificate in its `dir` (its tls.rs has the same files): this computer asks for another's screen
+    /// as its receiver.
+    pub fn receiver(dir: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::named(dir, "receiver")
+    }
+
+    fn named(dir: &Path, who: &str) -> Result<Self, Box<dyn Error>> {
+        let cert_path = dir.join(format!("{who}-cert.pem"));
+        let key_path = dir.join(format!("{who}-key.pem"));
         if !cert_path.exists() || !key_path.exists() {
             let key = rcgen::KeyPair::generate()?;
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
             params
                 .distinguished_name
-                .push(rcgen::DnType::CommonName, "Luch sender");
+                .push(rcgen::DnType::CommonName, format!("Luch {who}"));
             // Pinned, never checked for dates; far ahead so that no TLS library minds.
             params.not_after = rcgen::date_time_ymd(2055, 1, 1);
             let cert = params.self_signed(&key)?;

@@ -47,6 +47,8 @@ pub enum Asked {
     Open(Option<String>),
     /// The same, with the window's settings open.
     Settings(Option<String>),
+    /// The same, with the devices to ask for their screen.
+    AskScreen(Option<String>),
     /// Start Luch at login, or not.
     Autostart(bool),
     /// The menu opened: look for TVs again.
@@ -301,6 +303,10 @@ impl Tray {
         if self.window {
             items.push(Tray::item(&i18n::t(self.words.lang, "tray-open"), |tray| {
                 tray.open()
+            }));
+            items.push(Tray::item(&i18n::t(self.words.lang, "tray-ask"), |tray| {
+                let token = ksni::current_xdg_activation_token();
+                let _ = tray.asked.send(Asked::AskScreen(token));
             }));
             items.push(Tray::item(
                 &i18n::t(self.words.lang, "tray-settings"),
@@ -677,6 +683,7 @@ mod tests {
                 "Зупинити показ",
                 "-",
                 "Відкрити Luch",
+                "Запросити екран…",
                 "Налаштування",
                 "-",
                 "Вимкнути Luch"
@@ -832,6 +839,7 @@ mod tests {
                 "my__tv",
                 "-",
                 "Open Luch",
+                "Ask for the screen…",
                 "Settings",
                 "-",
                 "Quit Luch"
@@ -842,8 +850,10 @@ mod tests {
         click(&mut tray, 4);
         assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
         click(&mut tray, 5);
+        assert_eq!(asks.try_recv(), Ok(Asked::AskScreen(None)));
+        click(&mut tray, 6);
         assert_eq!(asks.try_recv(), Ok(Asked::Settings(None)));
-        click(&mut tray, 7);
+        click(&mut tray, 8);
         assert_eq!(asks.try_recv(), Ok(Asked::Quit));
     }
 
