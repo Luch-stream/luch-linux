@@ -193,6 +193,14 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Tue Dec 29 2026 Anton Palgunov <toxblh@gmail.com> 0.8.4-alt0.1
+- New version 0.8.4: this computer asks another one or a phone for its
+  screen, from the tray, the window, the GNOME menu, the KDE widget and
+  luchctl ask; of several monitors control lands on the one shown; a
+  move to a new TV asks for its code; the screen on a DLNA TV without a
+  GPU encoder no longer breaks up on key frames, with more time for the
+  sound; the delay shown is the whole one or none.
+
 * Mon Dec 28 2026 Anton Palgunov <toxblh@gmail.com> 0.8.3-alt0.1
 - New version 0.8.3: the fast mode starts again on slow GPUs (PinePhone
   Pro); TVs are looked for only while a list is open, never over a modem;
