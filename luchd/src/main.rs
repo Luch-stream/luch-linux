@@ -220,7 +220,7 @@ struct State {
     /// The devices that can be asked for their screen, as ScreenSources found them last (asker.rs), and the one being
     /// asked.
     screen_sources: Vec<asker::Source>,
-    asking: Option<asker::Asking>,
+    screen_request: Option<asker::Asking>,
     /// Paired TVs whose person is reporting a problem there (PROTOCOL.md 6d), newest last: {id, name, report,
     /// number, time}, for TvReports.
     tv_reports: Vec<Value>,
@@ -3084,13 +3084,13 @@ impl Luch {
         let source = source.ok_or_else(|| {
             fdo::Error::InvalidArgs(format!("no device {id} to ask for its screen"))
         })?;
-        let old = self.st.lock().await.asking.take();
+        let old = self.st.lock().await.screen_request.take();
         if let Some(old) = old {
             old.withdraw().await;
         }
         let new = asker::Asking::start(conn.clone(), source);
         // Another call may have come in between.
-        let raced = self.st.lock().await.asking.replace(new);
+        let raced = self.st.lock().await.screen_request.replace(new);
         if let Some(raced) = raced {
             raced.withdraw().await;
         }
@@ -3101,7 +3101,7 @@ impl Luch {
     async fn cancel_screen_request(&self, id: String) {
         let asking = {
             let mut s = self.st.lock().await;
-            s.asking.take_if(|a| a.id == id)
+            s.screen_request.take_if(|a| a.id == id)
         };
         if let Some(a) = asking {
             a.withdraw().await;
