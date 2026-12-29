@@ -278,7 +278,7 @@ cannot show this screen", "enabled": false, "reason": "cannot show this screen"}
 - `rtt_ms` — время туда-обратно для ping канала управления.
 - `host_ms` — от захвата до готового пакета на передатчике (в режиме `fast` — от переключения буфера scanout).
 - `decode_ms` — время декодера, как его сообщает приёмник.
-- `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; собственная задержка дисплея не учтена.
+- `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; собственная задержка дисплея не учтена; `null`, если телевизор не сообщает свой буфер (Miracast, DLNA). `sent_ms` — часть этого компьютера и путь до телевизора.
 - `receiver.audio` — от приёмника, который это сообщает (luch-recv), числа его воспроизведения звука: `underruns`,
   `overflow_dropped`, `plc` (скрытые кадры), `stretched`, `late`, `repaired` (кадры, сыгранные из копии в следующем
   пакете), `dropped`/`repeated` (сэмплы, которые регулятор

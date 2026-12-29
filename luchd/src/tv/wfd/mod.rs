@@ -149,6 +149,7 @@ impl Opened {
             media: self.sender.clone(),
             profile: self.profile(),
             fps: self.neg.video.mode.fps,
+            buffered: false,
         }
     }
 }

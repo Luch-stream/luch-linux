@@ -1059,16 +1059,51 @@ static int upright_turns(int fd, uint32_t plane, uint32_t crtc) {
     return turns;
 }
 
+/// Whether the connector `c` is called `name`: the kernel's name (HDMI-A-1, KDE's too) or GNOME's (HDMI-1).
+static int connector_is(const drmModeConnector *c, const char *name) {
+    static const struct { uint32_t type; const char *kernel, *gnome; } NAMES[] = {
+        {DRM_MODE_CONNECTOR_HDMIA, "HDMI-A", "HDMI"}, {DRM_MODE_CONNECTOR_HDMIB, "HDMI-B", "HDMI-B"},
+        {DRM_MODE_CONNECTOR_DisplayPort, "DP", "DP"}, {DRM_MODE_CONNECTOR_eDP, "eDP", "eDP"},
+        {DRM_MODE_CONNECTOR_LVDS, "LVDS", "LVDS"}, {DRM_MODE_CONNECTOR_DSI, "DSI", "DSI"},
+        {DRM_MODE_CONNECTOR_DVII, "DVI-I", "DVI-I"}, {DRM_MODE_CONNECTOR_DVID, "DVI-D", "DVI-D"},
+        {DRM_MODE_CONNECTOR_DVIA, "DVI-A", "DVI-A"}, {DRM_MODE_CONNECTOR_VGA, "VGA", "VGA"},
+        {DRM_MODE_CONNECTOR_VIRTUAL, "Virtual", "Virtual"},
+    };
+    for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES; i++) if (NAMES[i].type == c->connector_type) {
+        char kernel[48], gnome[48];
+        snprintf(kernel, sizeof kernel, "%s-%u", NAMES[i].kernel, c->connector_type_id);
+        snprintf(gnome, sizeof gnome, "%s-%u", NAMES[i].gnome, c->connector_type_id);
+        return !strcmp(name, kernel) || !strcmp(name, gnome);
+    }
+    return 0;
+}
+
+/// The CRTC that drives the connector called `name` on this card; 0 when it has none of that name, or it is off.
+static uint32_t screen_crtc(int fd, const char *name) {
+    drmModeRes *res = name ? drmModeGetResources(fd) : NULL;
+    uint32_t crtc = 0;
+    for (int i = 0; res && !crtc && i < res->count_connectors; i++) {
+        drmModeConnector *c = drmModeGetConnectorCurrent(fd, res->connectors[i]);
+        if (c && connector_is(c, name)) {
+            drmModeEncoder *e = c->encoder_id ? drmModeGetEncoder(fd, c->encoder_id) : NULL;
+            if (e) { crtc = e->crtc_id; drmModeFreeEncoder(e); }
+        }
+        if (c) drmModeFreeConnector(c);
+    }
+    if (res) drmModeFreeResources(res);
+    return crtc;
+}
+
 /// The biggest active plane without an alpha channel (gamescope keeps the game there and draws the Steam overlay on a bigger
 /// ARGB plane: taking that one shows a black picture); the biggest of any kind if every plane has alpha. `crtc`: where
-/// it shows, told at once: a compositor may take the plane away again a moment later.
-static uint32_t find_plane(int fd, uint32_t *crtc) {
+/// it shows, told at once: a compositor may take the plane away again a moment later. `only`: that CRTC's planes, 0 for all.
+static uint32_t find_plane(int fd, uint32_t only, uint32_t *crtc) {
     drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
     if (!pr) DIE("no plane resources");
     uint32_t best = 0; uint64_t area = 0;
     for (uint32_t i = 0; i < pr->count_planes; i++) {
         drmModePlane *p = drmModeGetPlane(fd, pr->planes[i]);
-        if (p && p->fb_id) {
+        if (p && p->fb_id && (!only || p->crtc_id == only)) {
             drmModeFB2 *fb = drmModeGetFB2(fd, p->fb_id);
             uint64_t score = fb ? (uint64_t)fb->width * fb->height + ((fb->pixel_format & 0xff) == 'A' ? 0 : 1ull << 40) : 0;
             if (fb && score > area) { area = score; best = p->plane_id; *crtc = p->crtc_id; }
@@ -1288,7 +1323,7 @@ int luch_kms_shaders_ahead(void) {
             uint32_t crtc = 0;
             drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
             drmModePlaneRes *pr = drmModeGetPlaneResources(card);
-            int shows = pr && find_plane(card, &crtc);
+            int shows = pr && find_plane(card, 0, &crtc);
             if (pr) drmModeFreePlaneResources(pr);
             if (shows || !node[0]) render_node(card, node, sizeof node);
             if (shows) render = node;
@@ -1308,6 +1343,7 @@ int luch_kms_main(int argc, char **argv) {
     const char *render_env = getenv("LUCH_KMS_RENDER");
     int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0, max_fps = 0;
     const char *codec_name = "h264_vaapi", *profile = NULL;
+    const char *screen = NULL;
     int cpu = 0, hdr = 0, follow = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bench")) bench = 1;
@@ -1317,6 +1353,7 @@ int luch_kms_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) keepalive_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-fps") && i + 1 < argc) max_fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
+        else if (!strcmp(argv[i], "--screen") && i + 1 < argc) screen = argv[++i];
         // The stream's colour, for a receiver that takes both: luch-kms ends when the picture's own is the other for a
         // while (COLOUR_NOW), and luchd starts again in it. Without the option: SDR throughout.
         else if (!strcmp(argv[i], "--colour") && i + 1 < argc) { hdr = !strcmp(argv[++i], "pq"); follow = 1; }
@@ -1334,9 +1371,11 @@ int luch_kms_main(int argc, char **argv) {
     // framebuffer's (simpledrm's boot console) only where no GPU has a card.
     int card = -1; uint32_t plane = 0, crtc = 0; char probe[32];
     const int pass_firmware = !card_path && luch_gpu_card_exists();
-    for (int n = 0; n < 8 && !plane; n++) {
-        if (card_path && n) break;
-        snprintf(probe, sizeof probe, "/dev/dri/card%d", n);
+    // The monitor asked for by name on whichever card has it, before the biggest one of the first card that shows any.
+    for (int n = screen ? -8 : 0; n < 8 && !plane; n++) {
+        const int named = n < 0;
+        if (card_path && n != 0 && n != -8) continue;
+        snprintf(probe, sizeof probe, "/dev/dri/card%d", named ? n + 8 : n);
         const char *path = card_path ? card_path : probe;
         if (card >= 0) close(card);
         if ((card = open(path, O_RDWR | O_CLOEXEC)) < 0) continue;
@@ -1344,7 +1383,8 @@ int luch_kms_main(int argc, char **argv) {
         drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         drmSetClientCap(card, DRM_CLIENT_CAP_ATOMIC, 1);
         drmModePlaneRes *pr = drmModeGetPlaneResources(card);
-        if (pr) { drmModeFreePlaneResources(pr); plane = find_plane(card, &crtc); }
+        uint32_t only = named ? screen_crtc(card, screen) : 0;
+        if (pr) { drmModeFreePlaneResources(pr); if (!named || only) plane = find_plane(card, only, &crtc); }
     }
     // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words. Or NVIDIA's
     // driver has no modesetting, said so.

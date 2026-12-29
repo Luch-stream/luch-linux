@@ -2344,6 +2344,7 @@ impl Luch {
             conn: conn.clone(),
             from: old.ways[0].id.clone(),
             to: new.ways[0].id.clone(),
+            new_ids: new.ways.iter().map(|w| w.id.clone()).collect(),
             on,
             own,
             plan: plan.clone(),
@@ -4270,6 +4271,8 @@ struct MoveSteps {
     /// The rows' ids.
     from: String,
     to: String,
+    /// The ids of the new TV's ways: under one of them it asks for its code.
+    new_ids: Vec<String>,
     /// The id the old show runs under.
     on: String,
     /// What was cast there; None for a mirror or this computer's sound.
@@ -4292,21 +4295,47 @@ impl MoveSteps {
             .find(|(_, o)| o.row == self.to)
             .map_or(self.to.clone(), |(id, _)| id.clone())
     }
-}
 
-/// An error's words, without zbus's name for it.
-fn words_of(e: fdo::Error) -> String {
-    match e {
-        fdo::Error::Failed(w)
-        | fdo::Error::InvalidArgs(w)
-        | fdo::Error::NotSupported(w)
-        | fdo::Error::AccessDenied(w) => w,
-        e => e.to_string(),
+    /// The new TV asked for its code or password (`why`: its refusal): waits for the person's answer, which any
+    /// front-end may take (each hears PairChanged). Err: it was given up, wrong, or the old show ended meanwhile.
+    async fn paired(&self, why: String) -> Result<(), String> {
+        let until = tokio::time::Instant::now() + moving::PAIR_WITHIN;
+        let states = |s: &State, ids: &[String]| -> Vec<Value> {
+            ids.iter().map(|id| pairing_state(s, id)).collect()
+        };
+        // Of the TV's ways the one that asks: another's old answer is not this one's.
+        let (asking, had) = {
+            let s = self.luch.st.lock().await;
+            let asks = |id: &&String| moving::answered(&states(&s, &[id.to_string()])).is_none();
+            let asking: Vec<String> = self.new_ids.iter().filter(asks).cloned().collect();
+            (asking, s.sources.contains_key(&self.on))
+        };
+        if asking.is_empty() {
+            return Err(why);
+        }
+        eprintln!("[luchd] move: {why}");
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let s = self.luch.st.lock().await;
+            let plays = match self.own {
+                Some(_) => moving::plays(&self.on),
+                None => !had || s.sources.contains_key(&self.on),
+            };
+            if !plays {
+                return Err("the show ended meanwhile".into());
+            }
+            match moving::answered(&states(&s, &asking)) {
+                Some(r) => return r,
+                None if tokio::time::Instant::now() > until => {
+                    return Err("it was not paired".into())
+                }
+                None => {}
+            }
+        }
     }
-}
 
-impl moving::Steps for MoveSteps {
-    async fn start_new(&self) -> Result<bool, String> {
+    /// `Cast` or `Mirror` on the new TV, as start_new answers.
+    async fn start(&self) -> Result<bool, String> {
         match (&self.own, &self.plan) {
             (Some(own), Some(plan)) => {
                 let options = moving::options(&own.options, plan).to_string();
@@ -4345,6 +4374,31 @@ impl moving::Steps for MoveSteps {
                 }
                 Ok(!waits)
             }
+        }
+    }
+}
+
+/// An error's words, without zbus's name for it.
+fn words_of(e: fdo::Error) -> String {
+    match e {
+        fdo::Error::Failed(w)
+        | fdo::Error::InvalidArgs(w)
+        | fdo::Error::NotSupported(w)
+        | fdo::Error::AccessDenied(w) => w,
+        e => e.to_string(),
+    }
+}
+
+impl moving::Steps for MoveSteps {
+    async fn start_new(&self) -> Result<bool, String> {
+        // A code to type is no refusal: the show starts there once it is typed. A wrong one ends the move, and
+        // the show stays where it is.
+        match self.start().await {
+            Err(why) if moving::asks_for_pairing(&why) => {
+                self.paired(why).await?;
+                self.start().await
+            }
+            r => r,
         }
     }
 
@@ -6921,7 +6975,7 @@ async fn start_mirror(
         // of the screen shown here and never more pixels than it has: bars only for the shape.
         display::Aim::Shown(match source {
             ashpd::desktop::screencast::SourceType::WINDOW => None,
-            _ => display::biggest_monitor().await.map(|m| m.0),
+            _ => display::biggest_monitor().await.map(|m| m.screen.px),
         })
     };
     let ws = c.media.clone();
@@ -7583,6 +7637,7 @@ async fn start_live_sound(
             media: stream.clone(),
             profile: None,
             fps: mirror::FPS,
+            buffered: false,
         }),
         kbps: 0,
         audio: Some(json!({"codec": limits::PCM, "rate": 48000, "channels": 2,
@@ -7879,6 +7934,7 @@ async fn start_dlna_screen(
             media: stream.clone(),
             profile: None,
             fps: live_ts::FPS,
+            buffered: true,
         }),
         kbps: live_ts::KBPS,
         // PCM from the capture, made AAC by the stream.
@@ -8738,8 +8794,8 @@ async fn start_airplay_screen(
     // device's screen), as an iPhone's does, and the device puts the bars where its own screen needs them. A 16:9
     // picture of a 16:10 screen had bars of ours inside it, and a Mac's AirPlay receiver showed them with its own.
     if kms && !mirror169 && o.size.is_none() && !boxed {
-        if let Some((px, _, _)) = display::biggest_monitor().await {
-            o.size = Some((px.width, px.height));
+        if let Some(m) = display::biggest_monitor().await {
+            o.size = Some((m.screen.px.width, m.screen.px.height));
         }
     }
     // A screen chosen in the portal's dialog may come long after this: its session starts at the first picture
@@ -9411,7 +9467,7 @@ async fn miracast_offer(
     // Full HD, or 4K by the TV's mirror mode (modes.rs): only with H.265, which only R2 sinks take.
     let shown = display::biggest_monitor()
         .await
-        .map(|m| (m.0.width, m.0.height));
+        .map(|m| (m.screen.px.width, m.screen.px.height));
     let max = modes::mode(row).wfd_max(codecs.contains(&tv::wfd::proto::Codec::H265), shown);
     let ours = tv::wfd::proto::Ours {
         codecs,

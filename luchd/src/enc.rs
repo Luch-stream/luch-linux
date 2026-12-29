@@ -16,6 +16,7 @@ extern "C" {
         h: c_int,
         fps: c_int,
         kbps: c_int,
+        vbv_ms: c_int,
         profile: *const c_char,
         err: *mut c_char,
         n: usize,
@@ -123,7 +124,7 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
             if let Some(ok) = seen.lock().unwrap().get(&key) {
                 return *ok;
             }
-            let r = Encoder::open(node, ffmpeg_name(m), 1920, 1080, 60, 20_000, None);
+            let r = Encoder::open(node, ffmpeg_name(m), 1920, 1080, 60, 20_000, 16, None);
             if let Err(e) = &r {
                 eprintln!("[luchd] {node}: no {} ({e})", ffmpeg_name(m));
             }
@@ -203,7 +204,7 @@ pub fn kms_encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
         if let Some(ok) = seen.lock().unwrap().get(name) {
             return *ok;
         }
-        let r = Encoder::open("", name, 1920, 1080, 60, 20_000, None);
+        let r = Encoder::open("", name, 1920, 1080, 60, 20_000, 16, None);
         if let Err(e) = &r {
             eprintln!("[luchd] {node}: no {name} ({e})");
         }
@@ -233,7 +234,7 @@ pub fn kms_encoder(node: &str, mime: &str) -> &'static str {
 pub fn software_encoder() -> Option<&'static str> {
     ["libx264", "libopenh264"]
         .into_iter()
-        .find(|codec| Encoder::open("", codec, 64, 64, 60, 1_000, None).is_ok())
+        .find(|codec| Encoder::open("", codec, 64, 64, 60, 1_000, 16, None).is_ok())
 }
 
 /// One NV12 DMA-BUF frame: a single fd holding both planes.
@@ -266,6 +267,7 @@ impl Encoder {
         h: u32,
         fps: u32,
         kbps: u32,
+        vbv_ms: u32,
         profile: Option<&str>,
     ) -> Result<Self, String> {
         let node = CString::new(render_node).map_err(|e| e.to_string())?;
@@ -284,6 +286,7 @@ impl Encoder {
                 h as c_int,
                 fps as c_int,
                 kbps as c_int,
+                vbv_ms as c_int,
                 profile.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                 err.as_mut_ptr(),
                 err.len(),
@@ -546,7 +549,7 @@ mod tests {
     /// driver) it is refused in its own words, not in VA-API's.
     #[test]
     fn nvenc_is_opened_on_its_own() {
-        match Encoder::open("", "h264_nvenc", 1920, 1080, 60, 20_000, None) {
+        match Encoder::open("", "h264_nvenc", 1920, 1080, 60, 20_000, 16, None) {
             Ok(_) => eprintln!("h264_nvenc opens here: an NVIDIA GPU"),
             Err(e) if e.contains("not available") => eprintln!("this FFmpeg has no NVENC: {e}"),
             Err(e) => assert!(

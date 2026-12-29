@@ -1,7 +1,9 @@
 //! Receiver display dimensions and temporary GNOME layout for extended desktops.
+use crate::input::map::Rect;
 use luch_proto::msg::{Message, VideoDecoder, Welcome};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use zbus::{zvariant::OwnedValue, Connection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,29 +168,99 @@ pub fn rung_size(aim: &Aim, welcomes: &[&Value], codec: &str, gpu: bool, fps: u3
     }
 }
 
-/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in the desktop's layout,
-/// and the layout's bounding box, logical pixels. Asked of GNOME, else of KDE; None on other desktops.
-pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
-    match mutter_biggest().await {
-        Some(monitor) => Some(monitor),
-        None => kde_biggest().await.map(|m| (m.px, m.area, m.layout)),
+/// A monitor that is on, as GNOME or KDE tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    /// The connector's name: `HDMI-A-1` in KDE (the kernel's), `HDMI-1` in GNOME.
+    pub name: String,
+    /// GNOME: the vendor, product and serial it knows the monitor by; its touch screens are given to one by them.
+    pub edid: Option<[String; 3]>,
+    /// Quarter turns from how the panel is built, as `wl_output` counts them.
+    pub turns: u8,
+    pub primary: bool,
+    pub px: Size,
+    /// Where it lies in the desktop's layout, logical pixels.
+    pub area: Rect,
+}
+
+/// The monitor a show has, and the layout's bounding box, logical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub screen: Screen,
+    pub layout: Rect,
+    /// GNOME: another monitor has the same vendor, product and serial.
+    pub twin: bool,
+}
+
+/// The monitors that are on: asked of GNOME, else of KDE; empty on other desktops.
+pub async fn screens() -> Vec<Screen> {
+    match mutter_screens().await {
+        Some(all) if !all.is_empty() => all,
+        _ => kde_screens().await.unwrap_or_default(),
     }
 }
 
-/// A monitor as KDE tells it.
-#[derive(Debug, PartialEq)]
-pub struct KdeMonitor {
-    /// The connector's name (`HDMI-A-1`).
-    pub name: String,
-    /// Quarter turns from how the panel is built, as KWin counts them.
-    pub turns: u8,
-    pub px: Size,
-    pub area: crate::input::map::Rect,
-    pub layout: crate::input::map::Rect,
+/// The biggest monitor, what luch-kms takes (the largest plane; it is told this one by name, `--screen`, for of two
+/// alike it would take either). Of monitors of one size the primary one.
+pub async fn biggest_monitor() -> Option<Shown> {
+    let all = screens().await;
+    let shown = biggest_of(&all);
+    if let Ok(mut n) = KMS_SCREEN.lock() {
+        *n = shown
+            .as_ref()
+            .filter(|_| all.len() > 1)
+            .map(|m| m.screen.name.clone());
+    }
+    shown
 }
 
-/// `biggest_monitor` of KDE. None on other desktops.
-pub async fn kde_biggest() -> Option<KdeMonitor> {
+/// `biggest_monitor`'s name when there are several, as it was last asked: every show asks for its size before it starts.
+static KMS_SCREEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// The monitor luch-kms is to show, None when there is no choice (or nobody knows the monitors here).
+pub fn kms_screen() -> Option<String> {
+    KMS_SCREEN.lock().ok()?.clone()
+}
+
+fn biggest_of(all: &[Screen]) -> Option<Shown> {
+    let pixels = |s: &Screen| u64::from(s.px.width) * u64::from(s.px.height);
+    let mut best = all.first()?;
+    for s in &all[1..] {
+        if (pixels(s), s.primary) > (pixels(best), best.primary) {
+            best = s;
+        }
+    }
+    shown(all, best)
+}
+
+/// The monitor whose corner is at `position` of the layout: the one a portal's stream shows. A stream of the whole
+/// desktop starts at a monitor's corner too, so it must be as big (`size`, logical pixels) as well.
+pub async fn monitor_at(position: Option<(i32, i32)>, size: Option<(i32, i32)>) -> Option<Shown> {
+    at_of(&screens().await, position?, size?)
+}
+
+fn at_of(all: &[Screen], position: (i32, i32), size: (i32, i32)) -> Option<Shown> {
+    // The desktops round a scaled monitor's size each their own way.
+    let near = |a: f64, b: i32| (a - f64::from(b)).abs() <= 2.0;
+    let s = all.iter().find(|s| {
+        near(s.area.x, position.0)
+            && near(s.area.y, position.1)
+            && near(s.area.w, size.0)
+            && near(s.area.h, size.1)
+    })?;
+    shown(all, s)
+}
+
+fn shown(all: &[Screen], s: &Screen) -> Option<Shown> {
+    let layout = all.iter().map(|s| s.area).reduce(union)?;
+    Some(Shown {
+        screen: s.clone(),
+        layout,
+        twin: s.edid.is_some() && all.iter().filter(|o| o.edid == s.edid).count() > 1,
+    })
+}
+
+async fn kde_screens() -> Option<Vec<Screen>> {
     let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE"));
     if !kde {
         return None;
@@ -204,14 +276,12 @@ pub async fn kde_biggest() -> Option<KdeMonitor> {
         .ok()?
         .ok()?
         .ok()?;
-    kscreen_biggest(&serde_json::from_slice(&said.stdout).ok()?)
+    kscreen_screens(&serde_json::from_slice(&said.stdout).ok()?)
 }
 
-/// The biggest of the outputs that are on, from what `kscreen-doctor -j` prints.
-fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
-    use crate::input::map::Rect;
-    let mut layout: Option<Rect> = None;
-    let mut best: Option<(String, u8, Size, Rect)> = None;
+/// The outputs that are on, from what `kscreen-doctor -j` prints.
+fn kscreen_screens(said: &Value) -> Option<Vec<Screen>> {
+    let mut all = Vec::new();
     for output in said["outputs"].as_array()? {
         if output["enabled"] != true {
             continue;
@@ -239,49 +309,43 @@ fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
             continue;
         };
         let scale = output["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
-        let r = Rect {
-            x: output["pos"]["x"].as_f64().unwrap_or(0.0),
-            y: output["pos"]["y"].as_f64().unwrap_or(0.0),
-            w: w as f64 / scale,
-            h: h as f64 / scale,
-        };
-        layout = Some(layout.map_or(r, |b| union(b, r)));
-        if best
-            .as_ref()
-            .is_none_or(|(_, _, b, _)| px.width * px.height > b.width * b.height)
-        {
-            best = Some((name.into(), turns, px, r));
-        }
+        all.push(Screen {
+            name: name.into(),
+            edid: None,
+            turns,
+            // The first in order of priority is KDE's primary one.
+            primary: output["priority"] == 1,
+            px,
+            area: Rect {
+                x: output["pos"]["x"].as_f64().unwrap_or(0.0),
+                y: output["pos"]["y"].as_f64().unwrap_or(0.0),
+                w: w as f64 / scale,
+                h: h as f64 / scale,
+            },
+        });
     }
-    let (name, turns, px, area) = best?;
-    Some(KdeMonitor {
-        name,
-        turns,
-        px,
-        area,
-        layout: layout?,
-    })
+    Some(all)
 }
 
 /// The smallest box around both.
-fn union(a: crate::input::map::Rect, b: crate::input::map::Rect) -> crate::input::map::Rect {
+fn union(a: Rect, b: Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
-    crate::input::map::Rect {
+    Rect {
         x: x0,
         y: y0,
         w: x1 - x0,
         h: y1 - y0,
     }
 }
-
-async fn mutter_biggest() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
-    use crate::input::map::Rect;
+async fn mutter_screens() -> Option<Vec<Screen>> {
     let conn = Connection::session().await.ok()?;
-    let state = state(&conn).await.ok()?;
+    Some(mutter_screens_of(&state(&conn).await.ok()?))
+}
+
+fn mutter_screens_of(state: &State) -> Vec<Screen> {
     let logical_mode = number(&state.3, "layout-mode").unwrap_or(1) == 1;
-    let mut layout: Option<Rect> = None;
-    let mut best: Option<(Size, Rect)> = None;
+    let mut all = Vec::new();
     for l in &state.2 {
         let Some(monitor) = l.5.first().and_then(|s| state.1.iter().find(|m| &m.0 == s)) else {
             continue;
@@ -296,23 +360,25 @@ async fn mutter_biggest() -> Option<(Size, crate::input::map::Rect, crate::input
             (mode.1, mode.2)
         };
         let div = if logical_mode { l.2 } else { 1.0 };
-        let r = Rect {
-            x: l.0 as f64,
-            y: l.1 as f64,
-            w: pw as f64 / div,
-            h: ph as f64 / div,
-        };
-        layout = Some(layout.map_or(r, |b| union(b, r)));
-        let px = Size {
-            width: pw.max(0) as u32,
-            height: ph.max(0) as u32,
-        };
-        if best.is_none_or(|(b, _)| px.width * px.height > b.width * b.height) {
-            best = Some((px, r));
-        }
+        let (name, vendor, product, serial) = monitor.0.clone();
+        all.push(Screen {
+            name,
+            edid: Some([vendor, product, serial]),
+            turns: (l.3 % 4) as u8,
+            primary: l.4,
+            px: Size {
+                width: pw.max(0) as u32,
+                height: ph.max(0) as u32,
+            },
+            area: Rect {
+                x: l.0 as f64,
+                y: l.1 as f64,
+                w: pw as f64 / div,
+                h: ph as f64 / div,
+            },
+        });
     }
-    let (px, area) = best?;
-    Some((px, area, layout?))
+    all
 }
 
 /// Use display capabilities, never the decoder's unrelated maximum coded frame size.
@@ -973,7 +1039,6 @@ mod tests {
 
     #[test]
     fn kdes_biggest_screen_that_is_on() {
-        use crate::input::map::Rect;
         let output = |name, enabled, x, (w, h): (u32, u32), scale, rotation| {
             json!({"name": name, "enabled": enabled, "pos": {"x": x, "y": 0}, "scale": scale, "rotation": rotation,
                    "currentModeId": "1", "modes": [{"id": "1", "size": {"width": w, "height": h}}]})
@@ -983,20 +1048,54 @@ mod tests {
             output("HDMI-A-1", true, 0, (1920, 1080), 1.0, 1),
             output("DP-1", true, 1920, (3840, 2160), 2.0, 2),
         ]});
-        let m = kscreen_biggest(&said).unwrap();
+        let m = biggest_of(&kscreen_screens(&said).unwrap()).unwrap();
         // The panel that is off does not count; the biggest stands turned and scaled.
         assert_eq!(
-            (m.name.as_str(), m.turns, m.px.width, m.px.height),
+            (
+                m.screen.name.as_str(),
+                m.screen.turns,
+                m.screen.px.width,
+                m.screen.px.height
+            ),
             ("DP-1", 1, 2160, 3840)
         );
         let rect = |x, y, w, h| Rect { x, y, w, h };
-        assert_eq!(m.area, rect(1920.0, 0.0, 1080.0, 1920.0));
+        assert_eq!(m.screen.area, rect(1920.0, 0.0, 1080.0, 1920.0));
         assert_eq!(m.layout, rect(0.0, 0.0, 3000.0, 1920.0));
         // Turned and flipped (KScreen's 128) stands as high as its plain turn.
         let flipped = json!({"outputs": [output("DP-1", true, 0, (1920, 1080), 1.0, 128)]});
-        let m = kscreen_biggest(&flipped).unwrap();
-        assert_eq!((m.turns, m.px.height), (3, 1920));
-        assert_eq!(kscreen_biggest(&json!({"outputs": []})), None);
+        let m = biggest_of(&kscreen_screens(&flipped).unwrap()).unwrap();
+        assert_eq!((m.screen.turns, m.screen.px.height), (3, 1920));
+        assert_eq!(
+            biggest_of(&kscreen_screens(&json!({"outputs": []})).unwrap()),
+            None
+        );
+    }
+
+    /// Two monitors alike (the report of 29 December): the primary one is shown, whichever is listed first, and a
+    /// portal's stream is known by where it starts and how big it is.
+    #[test]
+    fn of_two_monitors_alike_the_primary_one_is_shown() {
+        let screen = |name: &str, x: f64, primary| Screen {
+            name: name.into(),
+            edid: None,
+            turns: 0,
+            primary,
+            px: Size::default(),
+            area: Rect {
+                x,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+        };
+        let all = [screen("DP-1", 0.0, false), screen("DP-2", 1920.0, true)];
+        let m = biggest_of(&all).unwrap();
+        assert_eq!((m.screen.name.as_str(), m.layout.w), ("DP-2", 3840.0));
+        let left = at_of(&all, (0, 0), (1920, 1080)).unwrap();
+        assert_eq!(left.screen.name, "DP-1");
+        // The whole desktop starts where the left one does, and is neither.
+        assert_eq!(at_of(&all, (0, 0), (3840, 1080)), None);
     }
 
     /// A Horizon 20 Pro: menus at 1920x1080 on a 3840x2160 panel (PROTOCOL.md 5, `output`).

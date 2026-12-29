@@ -289,6 +289,38 @@ pub fn words_in(lang: &str, words: &str) -> String {
     }
 }
 
+/// Whether luchd's refusal is a question to the person: the new TV shows a code, or wants its AirPlay password. No
+/// failure of the move (PROTOCOL.md 4p): the show starts once it is answered.
+pub fn asks_for_pairing(why: &str) -> bool {
+    why.contains("asks for pairing") || why.contains("asks for its AirPlay password")
+}
+
+/// How long the person has to answer it; a Luch receiver lets its code go after two minutes itself.
+pub const PAIR_WITHIN: Duration = Duration::from_secs(150);
+
+/// Where the question stands, by the states of the new TV's ways (`Pairing`'s JSON): None while the person still
+/// has it, Some(Ok) once paired, Some(Err) with why it is over without that.
+pub fn answered(states: &[Value]) -> Option<Result<(), String>> {
+    let step = |v: &Value| v["step"].as_str().unwrap_or("none").to_string();
+    if states
+        .iter()
+        .any(|v| matches!(step(v).as_str(), "allow" | "code" | "password"))
+    {
+        return None;
+    }
+    if let Some(v) = states.iter().find(|v| step(v) == "failed") {
+        return Some(Err(v["reason"]
+            .as_str()
+            .unwrap_or("it was not paired")
+            .into()));
+    }
+    Some(if states.iter().any(|v| step(v) == "paired") {
+        Ok(())
+    } else {
+        Err("it was not paired".into())
+    })
+}
+
 /// What a move does to the TVs and the person; luchd's D-Bus object in luchd, fakes in the tests.
 pub trait Steps {
     /// Starts the show on the new TV: Ok(true) when it already shows (a mirror whose session is up), Ok(false) when
@@ -852,6 +884,31 @@ mod tests {
         )
         .await;
         assert_eq!(r, (true, "Moved to B".into()));
+    }
+
+    /// The report of 29 December: a move to a TV never connected before was a failure, its code never asked for.
+    #[test]
+    fn a_code_to_type_is_no_refusal_of_the_move() {
+        assert!(asks_for_pairing(
+            "TV asks for pairing: enter the code it shows (`luchctl pair tv`)"
+        ));
+        assert!(asks_for_pairing(
+            "TV asks for its AirPlay password: `luchctl pair tv <password>`"
+        ));
+        assert!(!asks_for_pairing("TV is busy"));
+        let s = |step: &str| json!({"step": step});
+        assert_eq!(answered(&[s("none"), s("allow")]), None);
+        assert_eq!(answered(&[s("code"), s("failed")]), None, "a new code");
+        assert_eq!(answered(&[s("none"), s("paired")]), Some(Ok(())));
+        assert_eq!(
+            answered(&[json!({"step": "failed", "reason": "wrong code"})]),
+            Some(Err("wrong code".into()))
+        );
+        assert_eq!(
+            answered(&[s("none")]),
+            Some(Err("it was not paired".into())),
+            "given up"
+        );
     }
 
     /// Without a converted retry to come, cannot_decode is the new TV's refusal at once.

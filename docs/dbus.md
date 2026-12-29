@@ -542,7 +542,7 @@ group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `Mirro
 - `rtt_ms` — round trip of the control-channel ping.
 - `host_ms` — capture → encoded packet on the sender (scanout flip time in `fast` mode).
 - `decode_ms` — the receiver's decoder time, as it reports it.
-- `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; the display's own latency is not included.
+- `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; the display's own latency is not included; `null` where the TV does not say how much it buffers (Miracast, DLNA). `sent_ms` is this computer's part and the way there.
 - `receiver.audio` — from a receiver that reports it (luch-recv), its sound playout: `underruns`,
   `overflow_dropped`, `plc` (frames concealed), `stretched`, `late`, `repaired` (frames played from a copy in a later
   packet), `dropped`/`repeated` (samples the clock
