@@ -34,6 +34,7 @@ pub mod screen_ask;
 pub mod session;
 pub mod show;
 pub mod text;
+pub mod trying;
 pub mod wfd;
 pub mod wire;
 

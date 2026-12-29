@@ -124,6 +124,29 @@ pub fn shards<'a>(
     })
 }
 
+/// How many parity shards go with a frame of `data` shards: one for each ten, at least one.
+pub fn parity_count(data: usize) -> usize {
+    data.div_ceil(10)
+}
+
+/// A frame's `count` parity shards: number j is the XOR of the data shards i with i % count == j, the last one padded
+/// with zeros. One loss in each group is put back, so a run of up to `count` lost datagrams is too.
+pub fn parity(data: &[u8], count: usize) -> Vec<Vec<u8>> {
+    let mut out = vec![vec![0u8; SHARD]; count];
+    if count > 0 {
+        for (i, shard) in data.chunks(SHARD).enumerate() {
+            xor(&mut out[i % count], shard);
+        }
+    }
+    out
+}
+
+fn xor(to: &mut [u8], from: &[u8]) {
+    for (t, f) in to.iter_mut().zip(from) {
+        *t ^= f;
+    }
+}
+
 /// 19-byte OpusHead (RFC 7845) for 48 kHz stereo: the audio codec-config packet, MediaCodec CSD-0.
 pub fn opus_head() -> [u8; 19] {
     let mut h = [0u8; 19];
@@ -161,6 +184,41 @@ struct Cur {
     at: Vec<Option<(u32, u32)>>,
     got: usize,
     in_order: bool,
+    /// The parity shards that came.
+    spare: Vec<Option<Vec<u8>>>,
+}
+
+impl Cur {
+    /// Puts the missing shards back when every group lacks at most one and has its parity; how many, or None.
+    fn repair(&mut self) -> Option<u32> {
+        let groups = self.spare.len();
+        if self.at.len() - self.got > groups {
+            return None;
+        }
+        let mut lost = vec![None; groups];
+        for i in (0..self.at.len()).filter(|&i| self.at[i].is_none()) {
+            self.spare[i % groups].as_ref()?;
+            if lost[i % groups].replace(i).is_some() {
+                return None;
+            }
+        }
+        let mut back = 0;
+        for (j, i) in lost.into_iter().enumerate() {
+            let Some(i) = i else { continue };
+            let mut shard = self.spare[j].take()?;
+            for (o, n) in self.at.iter().skip(j).step_by(groups).flatten() {
+                xor(&mut shard, &self.buf[*o as usize..(*o + *n) as usize]);
+            }
+            // Every shard is full but the last.
+            shard.truncate((self.hdr.len as usize).saturating_sub(i * SHARD));
+            self.at[i] = Some((self.buf.len() as u32, shard.len() as u32));
+            self.buf.extend_from_slice(&shard);
+            self.got += 1;
+            back += 1;
+        }
+        self.in_order = false;
+        Some(back)
+    }
 }
 
 /// Opens a sealed frame in place (PROTOCOL.md 4, sealed media), given its header; false when it does not.
@@ -176,6 +234,8 @@ pub struct Assembler {
     asked: bool,
     asked_at: Option<Instant>,
     pub lost: u32,
+    /// Shards put back from the parity.
+    pub repaired: u32,
 }
 
 impl Default for Assembler {
@@ -199,6 +259,7 @@ impl Assembler {
             asked: true,
             asked_at: Some(Instant::now()),
             lost: 0,
+            repaired: 0,
         }
     }
 
@@ -214,9 +275,9 @@ impl Assembler {
     pub fn push(&mut self, h: &Header, data: &[u8]) -> Push {
         let mut out = Push::default();
         if h.kind != KIND_VIDEO
-            || h.flags & F_PARITY != 0
             || h.data_shards == 0
             || h.data_shards > 4096
+            || h.parity_shards > h.data_shards
         {
             return out;
         }
@@ -251,16 +312,26 @@ impl Assembler {
             at: vec![None; h.data_shards as usize],
             got: 0,
             in_order: true,
+            spare: vec![None; h.parity_shards as usize],
         });
         let i = h.index as usize;
-        if i < cur.at.len() && cur.at[i].is_none() {
+        if h.flags & F_PARITY != 0 {
+            if data.len() == SHARD {
+                if let Some(s) = cur.spare.get_mut(i) {
+                    s.get_or_insert_with(|| data.to_vec());
+                }
+            }
+        } else if i < cur.at.len() && cur.at[i].is_none() {
             cur.in_order &= i == cur.got;
             cur.at[i] = Some((cur.buf.len() as u32, data.len() as u32));
             cur.buf.extend_from_slice(data);
             cur.got += 1;
         }
         if cur.got < cur.at.len() {
-            return out;
+            match cur.repair() {
+                Some(n) => self.repaired += n,
+                None => return out,
+            }
         }
         let c = self.cur.take().unwrap();
         self.last_done = Some(c.hdr.seq);
@@ -404,6 +475,51 @@ mod tests {
         let f = out.unwrap();
         assert_eq!((f.seq, f.pts_us, f.idr, f.host), (7, 1234, true, 5));
         assert_eq!(f.data, frame);
+    }
+
+    /// Every single loss and every run as long as the parity is put back, at every size of the last shard.
+    #[test]
+    fn parity_puts_losses_back() {
+        for bytes in [1, SHARD, SHARD + 1, 10 * SHARD, 40_000, 200_000] {
+            let frame: Vec<u8> = (0..bytes).map(|i| (i * 31 + i / 251) as u8).collect();
+            let n = bytes.div_ceil(SHARD);
+            let p = parity_count(n);
+            let mut parts: Vec<(Header, Vec<u8>)> = shards(KIND_VIDEO, F_IDR, 1, 0, 0, &frame)
+                .map(|(h, d)| (Header::parse(&h).unwrap().0, d.to_vec()))
+                .collect();
+            for (j, d) in parity(&frame, p).into_iter().enumerate() {
+                let mut h = parts[0].0;
+                h.flags |= F_PARITY;
+                h.index = j as u16;
+                parts.push((h, d));
+            }
+            for (h, _) in parts.iter_mut() {
+                h.parity_shards = p as u16;
+            }
+            for from in 0..n {
+                let mut a = Assembler::new();
+                let mut got = None;
+                for (i, (h, d)) in parts.iter().enumerate() {
+                    if !(from..(from + p).min(n)).contains(&i) {
+                        got = a.push(h, d).frame.or(got);
+                    }
+                }
+                assert!(
+                    got.is_some_and(|f| f.data == frame),
+                    "{bytes} bytes, lost from {from}"
+                );
+                assert_eq!(a.repaired as usize, p.min(n - from));
+            }
+            if n >= 10 {
+                let mut a = Assembler::new();
+                let lost = [0, p];
+                assert!(parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !lost.contains(i))
+                    .all(|(_, (h, d))| a.push(h, d).frame.is_none()));
+            }
+        }
     }
 
     #[test]

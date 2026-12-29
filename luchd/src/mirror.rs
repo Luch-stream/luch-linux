@@ -2086,6 +2086,15 @@ impl Dest {
 /// only.
 pub const IDR_COOLDOWN: Duration = Duration::from_millis(500);
 
+/// Tried (`LUCH_TRY=idr`): a lone receiver's requests, one lost keyframe after another, are answered sooner.
+fn idr_cooldown(grouped: bool, quick: bool) -> Duration {
+    if quick && !grouped {
+        Duration::from_millis(120)
+    } else {
+        IDR_COOLDOWN
+    }
+}
+
 /// The keyframe requests of a whole session (every member of a group, a web receiver's full queue) merged into one
 /// IDR, at most one per cooldown: receivers that all lost the same frame get one keyframe, not one each, and a request
 /// within the cooldown waits for its end instead of being lost.
@@ -2181,6 +2190,8 @@ struct Tx {
     first: AtomicBool,
     /// The web receiver's copies of earlier sound frames (a receiver over UDP has its own, in its Dest).
     red: Copies,
+    /// Tried (`LUCH_TRY=fec`): parity shards with every picture.
+    fec: bool,
     warned: AtomicBool,
     bytes: AtomicU64,
     lat_sum: AtomicU64, // host latency, 0.1 ms units, summed over frames
@@ -2262,8 +2273,10 @@ enum Out {
 
 /// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue. LUCH_UDP_BURST and
 /// LUCH_UDP_GAP_US (µs) change them, to measure what a network loses.
-fn burst() -> (usize, Duration) {
-    static B: std::sync::OnceLock<(usize, Duration)> = std::sync::OnceLock::new();
+/// The first pause comes after the third number (`LUCH_TRY=burst`: 64 shards, what a socket's buffer and a Wi-Fi queue
+/// take at once).
+fn burst() -> (usize, Duration, usize) {
+    static B: std::sync::OnceLock<(usize, Duration, usize)> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         (
@@ -2271,6 +2284,11 @@ fn burst() -> (usize, Duration) {
                 .filter(|&b| b > 0)
                 .map_or(16, |b| b as usize),
             Duration::from_micros(n("LUCH_UDP_GAP_US").unwrap_or(250)),
+            if luch_proto::trying::on("burst") {
+                64
+            } else {
+                1
+            },
         )
     })
 }
@@ -2321,6 +2339,7 @@ impl Tx {
             config_seq: AtomicU32::new(0),
             first: AtomicBool::new(true),
             red: None,
+            fec: luch_proto::trying::on("fec"),
             warned: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             lat_sum: AtomicU64::new(0),
@@ -2508,6 +2527,12 @@ impl Tx {
                 let dests = self.dests();
                 // Each receiver's frame: sealed with its own key over the header it will carry, its own delay D
                 // included (PROTOCOL.md 4, 4k), so the receiver authenticates exactly what it gets: D is read once.
+                // A receiver without FEC drops a parity shard by its flag.
+                let fec = self.kind == KIND_VIDEO && self.fec;
+                let spare = |len: usize| match fec {
+                    true => wire::parity_count(len.div_ceil(SHARD)) as u16,
+                    false => 0,
+                };
                 type Body<'a> = (&'a Dest, [u8; 2], u8, std::borrow::Cow<'a, [u8]>);
                 let frames: Vec<Body> = dests
                     .iter()
@@ -2528,6 +2553,7 @@ impl Tx {
                                     len as u32,
                                     host_lat,
                                 );
+                                h[6..8].copy_from_slice(&spare(len).to_be_bytes());
                                 h[22..24].copy_from_slice(&delay);
                                 std::borrow::Cow::Owned(seal.seal(&h, data))
                             }
@@ -2536,19 +2562,35 @@ impl Tx {
                         (&**d, delay, flags, body)
                     })
                     .collect();
+                let extra: Vec<Vec<Vec<u8>>> = frames
+                    .iter()
+                    .map(|(.., body)| wire::parity(body, spare(body.len()) as usize))
+                    .collect();
                 let parts: Vec<(&Dest, [u8; 2], Vec<_>)> = frames
                     .iter()
-                    .map(|(d, delay, flags, body)| {
+                    .zip(&extra)
+                    .map(|((d, delay, flags, body), extra)| {
                         let p = wire::shards(self.kind, *flags, seq, pts_us as u32, host_lat, body);
-                        (*d, *delay, p.collect())
+                        let mut p: Vec<([u8; HEADER], &[u8])> = p.collect();
+                        let first = p[0].0;
+                        p.extend(extra.iter().enumerate().map(|(j, shard)| {
+                            let mut h = first;
+                            h[1] |= wire::F_PARITY;
+                            h[2..4].copy_from_slice(&(j as u16).to_be_bytes());
+                            (h, &shard[..])
+                        }));
+                        for (h, _) in &mut p {
+                            h[6..8].copy_from_slice(&(extra.len() as u16).to_be_bytes());
+                        }
+                        (*d, *delay, p)
                     })
                     .collect();
                 let most = parts.iter().map(|(_, _, p)| p.len()).max().unwrap_or(0);
                 let mut pkt = Vec::with_capacity(HEADER + SHARD);
                 // Shard by shard to every receiver, so none of a group waits for the others' whole frame.
-                let (per_burst, gap) = burst();
+                let (per_burst, gap, free) = burst();
                 for i in 0..most {
-                    if i > 0 && i % per_burst == 0 {
+                    if i >= free && i % per_burst == 0 {
                         std::thread::sleep(gap); // ponytail: fixed pacing, ~3 ms for a 200 KB IDR
                     }
                     for (d, delay, p) in &parts {
@@ -5889,7 +5931,9 @@ fn kms_options(pic: &Picture) -> String {
         );
     }
     // A rate below the full one (a Cast TV noted dropping frames at 60): luch-kms keeps to it.
-    if !pic.steady && pic.fps < FPS {
+    // Tried (`LUCH_TRY=cap`): the full rate too, or a 120 Hz screen sends twice the pictures, and near twice the bitrate,
+    // the encoder was told of.
+    if !pic.steady && (pic.fps < FPS || luch_proto::trying::on("cap")) {
         opts += &format!(" --max-fps {}", pic.fps);
     }
     // Only for the CPU's rung: an older `luch-kms --serve` refuses what it does not know.
@@ -6906,7 +6950,10 @@ pub async fn run(
     let mut again = ClosePortal(None);
     let grouped = group.is_some();
     let tone = t.tone;
-    let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
+    let idr = Arc::new(IdrGate::new(idr_cooldown(
+        grouped,
+        luch_proto::trying::on("idr"),
+    )));
     let (kms_dead, mut kms_died) = mpsc::unbounded_channel::<String>();
     // What a report made during this show says of it (the tags stay until the next show sets its own).
     let path = if t.audio_only {
@@ -8373,11 +8420,16 @@ pub async fn run(
                     "{}",
                     crate::ladder::refusal_line(last, Some((next.codec, &next_name)))
                 );
-                if crate::ladder::new_start(before, next, t.sizes.as_ref()) {
-                    let next_size = t
-                        .sizes
-                        .as_ref()
-                        .map_or(size, |s| shaped(s.of(next), shared));
+                // The size a rung really sends: the processor's may be smaller than planned (soft_size), and a
+                // receiver not told of it went on at the old one (LUCH-81).
+                let sent = |r| {
+                    let planned = t.sizes.as_ref().map_or(size, |s| shaped(s.of(r), shared));
+                    soft_size(planned, ways.encoding(r), t.sink.is_some(), cores())
+                };
+                let next_size = sent(next);
+                if crate::ladder::new_start(before, next, t.sizes.as_ref())
+                    || sent(before) != next_size
+                {
                     eprintln!(
                         "{}",
                         crate::ladder::again_line(
@@ -12193,6 +12245,41 @@ mod tests {
         };
         assert_eq!(seqs(&mut vrx), [0, 1, 2, 3]);
         assert_eq!(seqs(&mut arx), (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_lone_receiver_may_be_answered_sooner() {
+        assert_eq!(idr_cooldown(false, true), Duration::from_millis(120));
+        for (grouped, quick) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(idr_cooldown(grouped, quick), IDR_COOLDOWN);
+        }
+    }
+
+    /// Parity shards of a sealed frame, a third of its groups' datagrams lost, the receiver's way.
+    #[test]
+    fn a_sealed_frame_with_parity_opens_after_losses() {
+        let key = [9u8; 16];
+        let (rx, mut d) = pair();
+        d.seal = Seal::new(&key);
+        let mut tx = Tx::udp(KIND_VIDEO, vec![d]);
+        tx.fec = true;
+        let frame: Vec<u8> = (0..SHARD * 25).map(|i| (i / 7) as u8).collect();
+        tx.send_frame(&frame, F_IDR, 1234, 5);
+        let open = Seal::new(&key).unwrap();
+        let mut asm =
+            wire::Assembler::sealed(Box::new(move |h: &wire::Header, f: &mut Vec<u8>| {
+                open.open(&h.to_bytes(), f)
+            }));
+        let (mut buf, mut got) = ([0u8; 2000], None);
+        for i in 0..26 + 3 {
+            let n = rx.recv(&mut buf).unwrap();
+            if ![4, 5, 24].contains(&i) {
+                let (h, data) = wire::Header::parse(&buf[..n]).unwrap();
+                got = asm.push(&h, data).frame.or(got);
+            }
+        }
+        assert_eq!(got.unwrap().data, frame);
+        assert_eq!(asm.repaired, 3);
     }
 
     #[test]
