@@ -313,12 +313,50 @@ pub(crate) fn aaaa(ty: u16, rdata: &[u8]) -> Option<std::net::Ipv6Addr> {
     (ty == 28).then(|| std::net::Ipv6Addr::from(b))
 }
 
+/// The answer to a receiver asked for without mDNS: as the other rungs found it.
+async fn answer_found(st: &Shared, id: String, reply: oneshot::Sender<Result<Receiver, String>>) {
+    let r = st.lock().await.found.get(&id).cloned();
+    let _ = reply.send(r.ok_or_else(|| format!("unknown receiver: {id}")));
+}
+
+/// The browser of receivers, as soon as there is an Avahi to give one.
+async fn first_browser(sys: &Connection) -> OwnedObjectPath {
+    let mut told = false;
+    loop {
+        match browser(sys, p::RECEIVER_TYPE).await {
+            Ok(p) => return p,
+            Err(e) => {
+                if !told {
+                    eprintln!("[luchd] no Avahi ({e}): receivers are found without mDNS until avahi-daemon runs");
+                    told = true;
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+    }
+}
+
 impl Worker {
     /// Without a system bus there is no Avahi: a receiver asked for is what the other rungs found, as it is.
     pub async fn run_without_avahi(mut self, st: Shared) {
         while let Some((id, reply)) = self.requests.recv().await {
-            let r = st.lock().await.found.get(&id).cloned();
-            let _ = reply.send(r.ok_or_else(|| format!("unknown receiver: {id}")));
+            answer_found(&st, id, reply).await;
+        }
+    }
+
+    /// What `first` gives; until then a receiver asked for is what the other rungs found. Nobody answered here before:
+    /// on a Steam Deck whose Avahi does not run, a show to a phone found over Bluetooth waited for ever.
+    async fn answering_until<T>(
+        &mut self,
+        st: &Shared,
+        first: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut first = std::pin::pin!(first);
+        loop {
+            tokio::select! {
+                t = &mut first => break t,
+                Some((id, reply)) = self.requests.recv() => answer_found(st, id, reply).await,
+            }
         }
     }
 
@@ -332,19 +370,7 @@ impl Worker {
         // Keep this browser alive: it is authoritative for ItemRemove throughout rescans. Without Avahi (not
         // installed, or not started, as on Arch) luchd still runs: the other rungs find receivers, and the browser
         // starts once Avahi is up.
-        let mut told = false;
-        let primary = loop {
-            match browser(&sys, p::RECEIVER_TYPE).await {
-                Ok(p) => break p,
-                Err(e) => {
-                    if !told {
-                        eprintln!("[luchd] no Avahi ({e}): receivers are found without mDNS until avahi-daemon runs");
-                        told = true;
-                    }
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-            }
-        };
+        let primary = self.answering_until(&st, first_browser(&sys)).await;
         let mut scan: Option<(OwnedObjectPath, Instant)> = None;
         let mut services = HashSet::new();
         let mut removed_during_scan = HashSet::new();
@@ -534,6 +560,27 @@ mod tests {
             tls_port: 47802,
             service: "TV".into(),
         }
+    }
+
+    /// While Avahi does not run, a receiver found another way (Bluetooth) is given at once, an unknown one refused.
+    #[tokio::test]
+    async fn a_receiver_is_given_while_avahi_is_waited_for() {
+        let st = Shared::default();
+        let mut phone = rx("192.168.0.26", &[]);
+        phone.service.clear();
+        st.lock().await.found.insert("id".into(), phone.clone());
+        let (asks, mut worker) = Discovery::new();
+        let (up, avahi) = oneshot::channel::<()>();
+        let waiting = tokio::spawn({
+            let st = st.clone();
+            async move { worker.answering_until(&st, avahi).await }
+        });
+        let ask =
+            |id: &str| tokio::time::timeout(Duration::from_secs(5), asks.receiver(id.to_string()));
+        assert_eq!(ask("id").await.expect("an answer"), Ok(phone));
+        assert!(ask("other").await.expect("an answer").is_err());
+        up.send(()).unwrap();
+        waiting.await.unwrap().unwrap();
     }
 
     /// The address a connection answered at stays first when the minute's resolution comes in the order of the rule.
