@@ -555,17 +555,55 @@ impl From<&str> for End {
 /// reads no screen: the person's to set right (LUCH-2B), said with why when the file has it and the kernel ignores it.
 fn kms_end(why: String) -> End {
     if kms_without_gl(&why) {
-        *KMS_NO_GL.lock().unwrap() = Some(why.clone());
+        *KMS_UNUSABLE.lock().unwrap() = Some((why.clone(), None));
     }
+    kms_end_in(why, x11_here())
+}
+
+/// Whether luchd runs in an X11 session (x11_session).
+fn x11_here() -> bool {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
-    kms_end_in(
-        why,
-        x11_session(
-            &var("XDG_SESSION_TYPE"),
-            &var("WAYLAND_DISPLAY"),
-            &var("DISPLAY"),
-        ),
+    x11_session(
+        &var("XDG_SESSION_TYPE"),
+        &var("WAYLAND_DISPLAY"),
+        &var("DISPLAY"),
     )
+}
+
+/// How long the fast mode is left alone after luch-kms crashed a show to its end: a GPU reset may be over by then, a
+/// driver that aborts it every time (NVIDIA's on Linux Mint, LUCH-EP) costs a few seconds once in a while.
+const KMS_CRASHED_FOR: Duration = Duration::from_secs(3600);
+
+/// In the words of a show that luch-kms' crashes ended: luchd starts it again by the screen's other way by itself.
+const KMS_GOES_ON: &str = "the fast mode crashed on this computer's GPU";
+
+/// Whether the show that ended with `reason` is to start again by the screen's other way (kms_crash_end).
+pub fn goes_on_otherwise(reason: &str) -> bool {
+    reason.contains(KMS_GOES_ON)
+}
+
+/// The end of a show whose luch-kms crashed (`why`) with nothing left to go on with in the fast mode: remembered, so
+/// that the next show, which luchd starts at once (main.rs mirror_failed), goes the other way. An outcome: the crash
+/// itself is reported where it is met.
+pub(crate) fn kms_crash_end(why: String) -> End {
+    *KMS_UNUSABLE.lock().unwrap() = Some((why.clone(), Some(std::time::Instant::now())));
+    kms_crash_words(&why, x11_here())
+}
+
+fn kms_crash_words(why: &str, x11: bool) -> End {
+    End::Outcome(format!(
+        "{KMS_GOES_ON}: the screen goes on through {} (the `monitor` mode) ({why})",
+        other_way(x11)
+    ))
+}
+
+/// What shows the screen where the fast mode cannot.
+fn other_way(x11: bool) -> &'static str {
+    if x11 {
+        "the X server"
+    } else {
+        "the desktop's screen sharing"
+    }
 }
 
 /// Whether luchd runs in an X11 session, from XDG_SESSION_TYPE, WAYLAND_DISPLAY and DISPLAY. A systemd user unit often
@@ -586,7 +624,8 @@ const KMS_NVIDIA_NO_PLANE: &str =
 /// luch-kms found no OpenGL ES it can convert the screen with on the GPU that shows it (LUCH-B4: "EGL context
 /// failed" on nouveau, Linux Mint with an Intel and an NVIDIA GPU): remembered for this run of luchd, and the fast
 /// mode's next shows go the screen's other way (main.rs without_kms) instead of failing the same way.
-static KMS_NO_GL: Mutex<Option<String>> = Mutex::new(None);
+/// A luch-kms that crashed is remembered the same way, since when it did (KMS_CRASHED_FOR).
+static KMS_UNUSABLE: Mutex<Option<(String, Option<std::time::Instant>)>> = Mutex::new(None);
 
 /// Whether luch-kms' last words `why` are its GPU's OpenGL ES failing it (kms.c egl_init).
 fn kms_without_gl(why: &str) -> bool {
@@ -599,9 +638,19 @@ fn kms_without_gl(why: &str) -> bool {
     .any(|k| why.contains(k))
 }
 
-/// Why the fast mode cannot run on this computer's GPU, once luch-kms said so in this run (KMS_NO_GL).
+/// Why the fast mode cannot run on this computer's GPU, once luch-kms said so in this run (KMS_UNUSABLE).
 pub fn kms_unusable() -> Option<String> {
-    KMS_NO_GL.lock().unwrap().clone()
+    unusable_at(&KMS_UNUSABLE.lock().unwrap(), std::time::Instant::now())
+}
+
+fn unusable_at(
+    known: &Option<(String, Option<std::time::Instant>)>,
+    now: std::time::Instant,
+) -> Option<String> {
+    let (why, crashed) = known.as_ref()?;
+    crashed
+        .is_none_or(|t| now.duration_since(t) < KMS_CRASHED_FOR)
+        .then(|| why.clone())
 }
 
 fn kms_end_in(why: String, x11: bool) -> End {
@@ -609,7 +658,7 @@ fn kms_end_in(why: String, x11: bool) -> End {
         return End::Outcome(format!(
             "the fast mode cannot use this computer's GPU to read the screen ({why}): show again, and the screen goes \
              through {} instead (the `monitor` mode); a GPU driver with OpenGL ES 3 lets the fast mode work",
-            if x11 { "the X server" } else { "the desktop's screen sharing" }
+            other_way(x11)
         ));
     }
     if why.contains(KMS_NVIDIA_NO_PLANE) && x11 {
@@ -7341,6 +7390,19 @@ pub async fn run(
                                         k.stop();
                                     }
                                     let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                    if group.is_none() && crate::ladder::kms_crashed(&why) {
+                                        luch_proto::crash::error_with(
+                                            "kms",
+                                            "luch-kms crashed before its first picture",
+                                            &[
+                                                ("render_node", ways.node.clone()),
+                                                ("node_gpu", crate::log::node_gpu(&ways.node)),
+                                                ("codec", codec.to_string()),
+                                                ("error", why.clone()),
+                                            ],
+                                        );
+                                        return Err(kms_crash_end(why));
+                                    }
                                     return Err(kms_end(why));
                                 }
                                 c = ctl.recv() => match c {
@@ -7431,6 +7493,9 @@ pub async fn run(
                         );
                         report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                        if t.kms && crate::ladder::kms_crashed(&refused) {
+                            return Err(kms_crash_end(refused));
+                        }
                         return Err(words.into());
                     }
                 }
@@ -8502,6 +8567,9 @@ pub async fn run(
                 report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
                 if primary_in {
                     let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                }
+                if t.kms && crate::ladder::kms_crashed(&e) {
+                    break 'show Err(kms_crash_end(e));
                 }
                 break 'show Err(words.into());
             }
@@ -12485,6 +12553,44 @@ mod tests {
             ),
             KmsGone::Broke
         );
+    }
+
+    /// LUCH-EP: NVIDIA's driver aborted luch-kms twice in seven seconds and the show ended. Its end now has luchd start
+    /// the show again by the other way, and the fast mode is left alone for an hour; a GPU without OpenGL ES stays so.
+    #[test]
+    fn a_show_luch_kms_crashed_goes_on_the_other_way() {
+        use std::time::Instant;
+        let why = "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGABRT (core dumped), \
+                   saying nothing";
+        for (x11, way) in [(true, "the X server"), (false, "screen sharing")] {
+            let end = kms_crash_words(why, x11);
+            assert!(
+                end.is_outcome() && goes_on_otherwise(end.text()),
+                "{}",
+                end.text()
+            );
+            assert!(
+                end.text().contains(way) && end.text().contains(why),
+                "{}",
+                end.text()
+            );
+            // With the TV's name before it, as AirPlay and DLNA tell it.
+            assert!(goes_on_otherwise(&format!("TV: {}", end.text())));
+            assert!(
+                !goes_on_otherwise(kms_end_in(why.into(), x11).text()),
+                "a group ends"
+            );
+        }
+        let t0 = Instant::now();
+        let crashed = Some((why.to_string(), Some(t0)));
+        assert_eq!(
+            unusable_at(&crashed, t0 + Duration::from_secs(3599)).as_deref(),
+            Some(why)
+        );
+        assert_eq!(unusable_at(&crashed, t0 + KMS_CRASHED_FOR), None);
+        let no_gl = Some(("luch-kms: EGL init failed".to_string(), None));
+        assert!(unusable_at(&no_gl, t0 + KMS_CRASHED_FOR * 9).is_some());
+        assert_eq!(unusable_at(&None, t0), None);
     }
 
     /// LUCH-24: "luch-kms stopped sending (failed to fill whole buffer)" said nothing of why. A helper that crashes

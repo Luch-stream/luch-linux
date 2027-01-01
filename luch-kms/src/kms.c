@@ -48,6 +48,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "cards.h"
+#include "crash.h"
 #include "nvenc.h"
 
 static int64_t mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
@@ -1339,6 +1340,7 @@ int luch_kms_shaders_ahead(void) {
 }
 
 int luch_kms_main(int argc, char **argv) {
+    luch_kms_say_crashes();
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
     int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0, max_fps = 0;

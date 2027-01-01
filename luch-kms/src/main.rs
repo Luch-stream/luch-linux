@@ -910,6 +910,54 @@ mod tests {
         );
     }
 
+    /// LUCH-EP: NVIDIA's driver aborted luch-kms without a word, and the report named only the signal. It now says where
+    /// before it goes, by the same signal as before.
+    #[test]
+    fn a_crash_says_where_and_ends_as_before() {
+        extern "C" {
+            fn luch_kms_say_crashes();
+        }
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        for sig in [libc::SIGABRT, libc::SIGSEGV] {
+            let mut ends = [0; 2];
+            // SAFETY: the child only calls what may be called after a fork, and dies of the signal.
+            let pid = unsafe {
+                assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
+                match libc::fork() {
+                    0 => {
+                        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+                        libc::dup2(ends[1], 2);
+                        luch_kms_say_crashes();
+                        libc::raise(sig);
+                        libc::_exit(0)
+                    }
+                    pid => pid,
+                }
+            };
+            let mut said = String::new();
+            let mut status = 0;
+            // SAFETY: both ends are ours, and the child is waited for once.
+            unsafe {
+                libc::close(ends[1]);
+                std::fs::File::from_raw_fd(ends[0])
+                    .read_to_string(&mut said)
+                    .unwrap();
+                assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            }
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == sig,
+                "{status:#x}"
+            );
+            assert!(
+                said.starts_with(&format!("luch-kms: crashed with signal {sig} ")),
+                "{said}"
+            );
+            assert!(said.contains("libc.so") && said.contains("+0x"), "{said}");
+            assert_eq!(said.lines().count(), 1, "{said}");
+        }
+    }
+
     extern "C" {
         fn luch_kms_import_attrs(
             fd: std::ffi::c_int,

@@ -1245,7 +1245,24 @@ impl Luch {
         // id) goes first. A Luch receiver at the same address wins over all of them.
         let groups = self.groups().await;
         let mut id = id;
-        if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
+        let group = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id));
+        {
+            let as_given = if by_hand {
+                format!("way:{id}")
+            } else {
+                id.clone()
+            };
+            let mut asked = ASKED.lock().unwrap();
+            for row in group
+                .iter()
+                .flat_map(|g| &g.ways)
+                .map(|w| &w.id)
+                .chain([&id])
+            {
+                asked.insert(row.clone(), (as_given.clone(), width, height));
+            }
+        }
+        if let Some(g) = group {
             let need = if source == "audio" { "audio" } else { "mirror" };
             let row = g.ways[0].id.clone();
             let way = if by_hand {
@@ -6023,6 +6040,51 @@ async fn pair_changed(conn: &Connection, id: &str, state: &Value) {
 }
 
 async fn mirror_failed(conn: &Connection, id: &str, reason: &str) {
+    // The fast mode crashed for good: the same show again, which takes the other way now (without_kms). That show is
+    // not fast, so this comes once; only when it does not start is the person told of a failure.
+    if mirror::goes_on_otherwise(reason) {
+        eprintln!("[luchd] {id}: {reason}; starting the show again");
+        show_again(conn, id);
+        return;
+    }
+    tell_failed(conn, id, reason).await;
+}
+
+/// The show `id` was last asked for, started again. No async fn: a show's end comes here, and a future that holds
+/// itself has no type.
+fn show_again(conn: &Connection, id: &str) {
+    let (way, width, height) = asked(id).unwrap_or((id.to_string(), 0, 0));
+    let (conn, id) = (conn.clone(), id.to_string());
+    tokio::spawn(async move {
+        let again = match conn
+            .object_server()
+            .interface::<_, Luch>(p::DBUS_PATH)
+            .await
+        {
+            Ok(i) => i
+                .get()
+                .await
+                .mirror_sized(way, "fast".into(), width, height, &conn)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = again {
+            tell_failed(&conn, &id, &e).await;
+        }
+    });
+}
+
+/// What each row (and each of its ways) was last asked to show with: the id as it was given ("way:" and all) and the
+/// size, for a show started again by luchd itself (mirror_failed).
+static ASKED: std::sync::Mutex<std::collections::BTreeMap<String, (String, u32, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn asked(id: &str) -> Option<(String, u32, u32)> {
+    ASKED.lock().unwrap().get(id).cloned()
+}
+
+async fn tell_failed(conn: &Connection, id: &str, reason: &str) {
     eprintln!("[luchd] mirroring to {id} failed: {reason}");
     // A move to it is refused, in the failure's words.
     moving::session(id, json!({"state": "error", "detail": reason}));
@@ -15322,17 +15384,9 @@ mod tests {
         );
     }
 
-    /// `Mirror(id, "virtual")` to a Miracast sink over the network: the second screen is captured at the mode the
-    /// sink agreed to, the size the TV shows full.
-    #[tokio::test]
-    async fn a_second_screen_over_miracast_is_the_sinks_size() {
-        use crate::tv::wfd::{fake_sink, mice, tests as wt};
-        use ashpd::desktop::screencast::SourceType;
-        let _seen = crate::p2p::sightings::isolated().await;
-        let Ok(client) = zbus::Connection::session().await else {
-            return eprintln!("no session bus: skipped");
-        };
-        let sink = fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+    /// A luchd of its own on the session bus that sees the one TV `sink`, and that TV's id.
+    async fn luchd_with(sink: &crate::tv::wfd::fake_sink::FakeSink) -> (zbus::Connection, String) {
+        use crate::tv::wfd::mice;
         let txt = HashMap::from([(
             "container_id".to_string(),
             "5f1c2e3d-0000-1000-8000-00000000bb01".to_string(),
@@ -15367,6 +15421,21 @@ mod tests {
             .build()
             .await
             .unwrap();
+        (server, id)
+    }
+
+    /// `Mirror(id, "virtual")` to a Miracast sink over the network: the second screen is captured at the mode the
+    /// sink agreed to, the size the TV shows full.
+    #[tokio::test]
+    async fn a_second_screen_over_miracast_is_the_sinks_size() {
+        use crate::tv::wfd::{fake_sink, tests as wt};
+        use ashpd::desktop::screencast::SourceType;
+        let _seen = crate::p2p::sightings::isolated().await;
+        let Ok(client) = zbus::Connection::session().await else {
+            return eprintln!("no session bus: skipped");
+        };
+        let sink = fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        let (server, id) = luchd_with(&sink).await;
         let dest = server.unique_name().unwrap().to_owned();
         let call = |m: &'static str, args: (String, &'static str)| {
             let (client, dest) = (client.clone(), dest.clone());
@@ -15409,5 +15478,61 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// LUCH-EP: the fast mode's helper crashed a show to its end, and the person had to start it again. luchd does now,
+    /// by the screen's other way, with no MirrorFailed; where it cannot, the failure is told as before.
+    #[tokio::test]
+    async fn a_show_the_fast_mode_crashed_starts_again_by_itself() {
+        use crate::tv::wfd::{fake_sink, tests as wt};
+        use ashpd::desktop::screencast::SourceType;
+        use futures_util::StreamExt;
+        let _seen = crate::p2p::sightings::isolated().await;
+        let Ok(client) = zbus::Connection::session().await else {
+            return eprintln!("no session bus: skipped");
+        };
+        let mut sink =
+            fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        let (server, id) = luchd_with(&sink).await;
+        let dest = server.unique_name().unwrap().to_owned();
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(dest.as_str())
+            .unwrap()
+            .member("MirrorFailed")
+            .unwrap()
+            .build();
+        let mut failed = zbus::MessageStream::for_match_rule(rule, &client, Some(8))
+            .await
+            .unwrap();
+        *CAPTURED.lock().unwrap() = None;
+        let end = crate::mirror::kms_crash_end(
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGABRT (core dumped), \
+             saying nothing"
+                .into(),
+        );
+        mirror_failed(&server, &id, &format!("[TV] Samsung: {end}")).await;
+        sink.until(|s| *s == fake_sink::Seen::Playing).await;
+        let (source, _) = CAPTURED.lock().unwrap().expect("the capture started");
+        assert_eq!(source, SourceType::MONITOR, "not the fast mode's");
+        client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "StopMirror",
+                &(id,),
+            )
+            .await
+            .unwrap();
+        // A TV that is not there: told, and the first MirrorFailed to come (none came for the show that went on).
+        mirror_failed(&server, "cast:gone", end.text()).await;
+        let m = tokio::time::timeout(Duration::from_secs(20), failed.next())
+            .await
+            .expect("no MirrorFailed")
+            .unwrap()
+            .unwrap();
+        let (who, _): (String, String) = m.body().deserialize().unwrap();
+        assert_eq!(who, "cast:gone");
     }
 }
