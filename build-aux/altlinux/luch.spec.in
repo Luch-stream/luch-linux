@@ -193,6 +193,11 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Fri Jan 01 2027 Anton Palgunov <toxblh@gmail.com> 0.8.6-alt0.1
+- New version 0.8.6: a show whose fast mode crashed goes on through the
+  desktop's usual capture, started again by luchd itself; the report of
+  such a crash says in which library it was.
+
 * Tue Dec 29 2026 Anton Palgunov <toxblh@gmail.com> 0.8.4-alt0.1
 - New version 0.8.4: this computer asks another one or a phone for its
   screen, from the tray, the window, the GNOME menu, the KDE widget and
